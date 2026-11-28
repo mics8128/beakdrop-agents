@@ -2,6 +2,10 @@
 // It never runs an agent itself; each plugin supplies `trigger`. Runs on Node >= 22 and Bun. Contract: ../../PROTOCOL.md
 // Plugins import this file by relative path and bundle it; core is not published on its own.
 
+import { randomUUID } from "node:crypto";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { dirname } from "node:path";
+
 /** Wake protocol version this core speaks (sent as X-Wake-Protocol). */
 export const PROTOCOL_VERSION = 1;
 
@@ -94,7 +98,313 @@ export interface QueueItem {
 /** Retry delays after a "retry" result; after the last one the item is dropped and logged. */
 export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
 
+const NET_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
+const CONFLICT_BACKOFF_MS = [2_000, 5_000, 15_000, 60_000];
+const AUTH_BACKOFF_MS = 5 * 60_000;
+const WATCHDOG_MS = 60_000;
+const HEALTHY_STREAM_MS = 30_000;
+
+const consoleLog: Logger = {
+	info: (m, f) => console.log(`[beakdrop] ${m}`, f ?? ""),
+	warn: (m, f) => console.warn(`[beakdrop] ${m}`, f ?? ""),
+	error: (m, f) => console.error(`[beakdrop] ${m}`, f ?? ""),
+};
+
+export function loadState(file: string, log: Logger = consoleLog): WakeState {
+	let raw: string;
+	try {
+		raw = readFileSync(file, "utf8");
+	} catch {
+		return { version: 1, identities: {} };
+	}
+	try {
+		const s = JSON.parse(raw);
+		if (s && s.version === 1 && s.identities && typeof s.identities === "object") return s;
+	} catch {}
+	log.warn("state file unreadable, starting empty", { file });
+	return { version: 1, identities: {} };
+}
+
+/** Atomic write: temp file in the same directory, fsync, rename. */
+export function saveState(file: string, state: WakeState): void {
+	mkdirSync(dirname(file), { recursive: true });
+	const tmp = `${file}.${process.pid}.tmp`;
+	const fd = openSync(tmp, "w", 0o600);
+	try {
+		writeSync(fd, JSON.stringify(state));
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+	renameSync(tmp, file);
+}
+
+const jitter = (ms: number) => Math.round(ms * (0.8 + Math.random() * 0.4));
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	if (signal.aborted) return Promise.resolve();
+	const t = setTimeout(done, ms);
+	function done() {
+		clearTimeout(t);
+		signal.removeEventListener("abort", done);
+		resolve();
+	}
+	signal.addEventListener("abort", done);
+	return promise;
+}
+
 export function startWake(options: WakeOptions): WakeHandle {
-	void options;
-	throw new Error("beakdrop core: startWake not implemented yet");
+	const o = options;
+	const log = o.log ?? consoleLog;
+	const maxConcurrent = o.maxConcurrent ?? 2;
+	const rate = o.rate ?? { max: 20, windowMs: 10 * 60_000 };
+	const conversation = o.conversation ?? ((e: WakeEvent) => e.route ?? e.thread_id);
+	const base = o.url.replace(/\/+$/, "");
+	const instance = randomUUID();
+
+	const state = loadState(o.stateFile, log);
+	for (const { agent } of o.identities) state.identities[agent] ??= { queue: [] };
+	// Items running when the last process died: count that as an attempt and run them again.
+	for (const [agent, ids] of Object.entries(state.identities)) {
+		ids.queue = ids.queue.filter((it) => {
+			if (!it.running) return true;
+			it.running = false;
+			it.attempts++;
+			if (it.attempts <= RETRY_DELAYS_MS.length) return true;
+			log.error("dropping event after retries", { agent, event: it.event.id, thread: it.event.thread_id });
+			return false;
+		});
+	}
+	const save = () => {
+		try {
+			saveState(o.stateFile, state);
+		} catch (e) {
+			log.error("state file write failed", { file: o.stateFile, error: String(e) });
+		}
+	};
+	save();
+
+	const connAbort = new AbortController(); // connections and backoff sleeps
+	const runAbort = new AbortController(); // running triggers (stop only)
+	let draining = false;
+	let active = 0;
+	const busy = new Set<string>(); // agent + "\0" + conversation
+	const starts = new Map<string, number[]>();
+	const running = new Set<Promise<void>>();
+	let idle: (() => void) | undefined;
+
+	function enqueue(agent: string, ev: WakeEvent) {
+		const ids = state.identities[agent];
+		ids.cursor = ev.id;
+		if (ev.type === "thread.done") {
+			ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
+		} else if (ev.type === "message.created" || ev.type === "thread.assigned") {
+			// Coalesce: one waiting run per thread is enough, the agent rereads the whole thread.
+			const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id);
+			if (waiting) Object.assign(waiting, { event: ev, attempts: 0, nextAt: Date.now() });
+			else ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
+		}
+		save();
+		pump();
+	}
+
+	function pump() {
+		if (draining || runAbort.signal.aborted) return;
+		const now = Date.now();
+		for (const [agent, ids] of Object.entries(state.identities)) {
+			const recent = (starts.get(agent) ?? []).filter((t) => now - t < rate.windowMs);
+			starts.set(agent, recent);
+			for (const it of [...ids.queue].sort((a, b) => a.nextAt - b.nextAt)) {
+				if (active >= maxConcurrent) return;
+				if (recent.length >= rate.max) break;
+				const key = `${agent}\0${conversation(it.event)}`;
+				if (it.running || it.nextAt > now || busy.has(key)) continue;
+				recent.push(now);
+				run(agent, ids, it, key);
+			}
+		}
+	}
+
+	function run(agent: string, ids: IdentityState, it: QueueItem, key: string) {
+		it.running = true;
+		active++;
+		busy.add(key);
+		save();
+		const p = (async () => {
+			let result: TriggerResult;
+			try {
+				result = await o.trigger(it.event, runAbort.signal);
+			} catch (e) {
+				log.warn("trigger failed", { agent, event: it.event.id, error: String(e) });
+				result = "retry";
+			}
+			it.running = false;
+			if (result === "ok") {
+				ids.queue = ids.queue.filter((x) => x !== it);
+			} else if (!runAbort.signal.aborted) {
+				// Aborted by stop(): keep the item as is, it runs again next start.
+				it.attempts++;
+				if (it.attempts > RETRY_DELAYS_MS.length) {
+					log.error("dropping event after retries", { agent, event: it.event.id, thread: it.event.thread_id });
+					ids.queue = ids.queue.filter((x) => x !== it);
+				} else {
+					it.nextAt = Date.now() + RETRY_DELAYS_MS[it.attempts - 1];
+				}
+			}
+			active--;
+			busy.delete(key);
+			save();
+		})();
+		running.add(p);
+		p.finally(() => {
+			running.delete(p);
+			if (running.size === 0) idle?.();
+			pump();
+		});
+	}
+
+	/** One connection; resolves with the HTTP status, or 0 for a network error / watchdog. */
+	async function connect(agent: string, token: string): Promise<number> {
+		const ac = new AbortController();
+		const signal = AbortSignal.any([connAbort.signal, ac.signal]);
+		let watchdog = setTimeout(() => ac.abort(), WATCHDOG_MS);
+		const kick = () => {
+			clearTimeout(watchdog);
+			watchdog = setTimeout(() => ac.abort(), WATCHDOG_MS);
+		};
+		try {
+			const cursor = state.identities[agent].cursor;
+			const res = await fetch(`${base}/api/wake/events`, {
+				headers: {
+					Authorization: `Bearer ${token}`,
+					Accept: "text/event-stream",
+					"X-Wake-Instance": instance,
+					"X-Wake-Protocol": String(PROTOCOL_VERSION),
+					"X-Wake-Client": o.client,
+					...(cursor !== undefined ? { "Last-Event-ID": String(cursor) } : {}),
+				},
+				signal,
+			});
+			if (res.status !== 200 || !res.body) {
+				const supported = res.headers.get("X-Wake-Protocol-Supported");
+				log.warn("wake connect refused", { agent, status: res.status, ...(supported ? { supported } : {}) });
+				await res.body?.cancel().catch(() => {});
+				return res.status;
+			}
+			log.info("wake connected", { agent });
+			const reader = res.body.getReader();
+			const dec = new TextDecoder();
+			let buf = "";
+			let id = "";
+			let type = "";
+			let data = "";
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				kick();
+				buf += dec.decode(value, { stream: true });
+				// A trailing \r may be the first half of \r\n: split without it and keep it buffered.
+				const hold = buf.endsWith("\r");
+				const lines = (hold ? buf.slice(0, -1) : buf).split(/\r\n|\r|\n/);
+				buf = (lines.pop() ?? "") + (hold ? "\r" : "");
+				for (const line of lines) {
+					if (line === "") {
+						if (data && id) handleEvent(agent, id, type, data);
+						type = data = "";
+						continue;
+					}
+					if (line.startsWith(":")) continue;
+					const i = line.indexOf(":");
+					const field = i < 0 ? line : line.slice(0, i);
+					const val = i < 0 ? "" : line.slice(i + 1).replace(/^ /, "");
+					if (field === "id") id = val;
+					else if (field === "event") type = val;
+					else if (field === "data") data = data ? `${data}\n${val}` : val;
+				}
+			}
+			return 200;
+		} catch (e) {
+			if (!connAbort.signal.aborted) log.warn("wake connection lost", { agent, error: String(e) });
+			return 0;
+		} finally {
+			clearTimeout(watchdog);
+		}
+	}
+
+	function handleEvent(agent: string, id: string, type: string, data: string) {
+		let ev: WakeEvent;
+		try {
+			ev = { ...JSON.parse(data), id: Number(id) };
+		} catch {
+			log.warn("bad wake event", { agent, id });
+			return;
+		}
+		if (!Number.isFinite(ev.id) || (type && type !== ev.type) || ev.agent !== agent) {
+			log.warn("ignoring inconsistent wake event", { agent, id, type });
+			return;
+		}
+		enqueue(agent, ev);
+	}
+
+	async function loop(agent: string, token: string) {
+		await Promise.resolve(); // let startWake finish wiring `loops` before a drain can await it
+		let failures = 0;
+		let conflicts = 0;
+		while (!connAbort.signal.aborted) {
+			if (o.shouldDrain?.()) {
+				drain();
+				return;
+			}
+			const started = Date.now();
+			const status = await connect(agent, token);
+			if (connAbort.signal.aborted) return;
+			let delay: number;
+			if (status === 401 || status === 403 || status === 400) {
+				delay = AUTH_BACKOFF_MS;
+			} else if (status === 409) {
+				delay = CONFLICT_BACKOFF_MS[Math.min(conflicts++, CONFLICT_BACKOFF_MS.length - 1)];
+			} else if (status === 200 && Date.now() - started >= HEALTHY_STREAM_MS) {
+				failures = conflicts = 0;
+				delay = 0;
+			} else {
+				delay = NET_BACKOFF_MS[Math.min(failures++, NET_BACKOFF_MS.length - 1)];
+			}
+			if (status === 200) conflicts = 0;
+			if (delay) await sleep(jitter(delay), connAbort.signal);
+		}
+	}
+
+	const { promise: done, resolve: finish } = Promise.withResolvers<void>();
+	let finishing: Promise<void> | undefined;
+	function waitIdle(): Promise<void> {
+		if (running.size === 0) return Promise.resolve();
+		const w = Promise.withResolvers<void>();
+		idle = w.resolve;
+		return w.promise;
+	}
+
+	function end(abortRuns: boolean): Promise<void> {
+		draining = true;
+		clearInterval(timer);
+		connAbort.abort();
+		if (abortRuns) runAbort.abort();
+		finishing ??= (async () => {
+			await Promise.all(loops);
+			await waitIdle();
+			save();
+			log.info("wake stopped", { drained: !abortRuns });
+			finish();
+		})();
+		return finishing;
+	}
+	function drain() {
+		if (!draining) void end(false);
+	}
+
+	const timer = setInterval(pump, 1_000);
+	const loops = o.identities.map(({ agent, token }) => loop(agent, token));
+	pump();
+
+	return { stop: () => end(true).then(() => done), done };
 }
