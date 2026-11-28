@@ -1,12 +1,13 @@
 // openclaw-beakdrop: an OpenClaw Gateway service that pulls Beakdrop wake events and starts an agent turn through
 // enqueueSessionEvent: in the session the thread's route names (the conversation that sent or read it), else in
-// session "msg:<thread_id>". A before_tool_call hook attaches the calling session as the route to mailbox send/read
-// (MCP params, or BEAKDROP_ROUTE for the msg CLI run through exec). External mail never triggers a turn (v1).
+// session "msg:<thread_id>". Each mailbox identity wakes its own OpenClaw agent (agentId, default: the identity name).
+// A before_tool_call hook attaches the calling session as the route to mailbox send/read (MCP params, or
+// BEAKDROP_ROUTE for the msg CLI run through exec). External mail never triggers a turn (v1).
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, startWake } from "../../core/src/index.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -52,7 +53,8 @@ interface PluginApi extends EnqueueApi {
 
 interface Config {
 	url: string;
-	identities: Array<{ agent: string; token: string }>;
+	/** agent: the mailbox identity; agentId: the OpenClaw agent it wakes (default: agent). */
+	identities: Array<{ agent: string; token: string; agentId?: string }>;
 }
 
 /** Fixed wording (spec §6.5); only ids, numbers and fixed phrases are filled in. */
@@ -87,7 +89,7 @@ export function routeSessionKey(route: string | undefined, agentId: string): str
 // enqueueSessionEvent's refusal for a session that does not exist (no createIfMissing).
 const MISSING = /origin is missing/i;
 
-export function makeTrigger(api: EnqueueApi, log: Logger) {
+export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a) {
 	return async (ev: WakeEvent): Promise<TriggerResult> => {
 		if (ev.external) {
 			log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
@@ -98,17 +100,18 @@ export function makeTrigger(api: EnqueueApi, log: Logger) {
 			log.error("dropping event with unexpected thread id or seq", { agent: ev.agent, event: ev.id });
 			return "ok";
 		}
+		const agentId = agentIdOf(ev.agent);
 		const enqueue = async (sessionKey: string, routed: boolean): Promise<TriggerResult | "missing"> => {
 			try {
 				const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
-					agentId: ev.agent,
+					agentId,
 					sessionKey,
 					...(routed ? {} : { createIfMissing: true as const }),
 				});
 				const accepted = await r.accepted;
 				if (!accepted?.ok) {
 					if (routed && MISSING.test(String(accepted?.error))) return "missing";
-					log.warn("turn not accepted", { agent: ev.agent, thread: ev.thread_id, error: String(accepted?.error) });
+					log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
 					return "retry";
 				}
 				// Done once accepted: the Gateway resumes an interrupted turn itself after a restart, so waiting for
@@ -120,11 +123,11 @@ export function makeTrigger(api: EnqueueApi, log: Logger) {
 				return "ok";
 			} catch (e) {
 				if (routed && MISSING.test(String(e))) return "missing";
-				log.warn("enqueue failed", { agent: ev.agent, thread: ev.thread_id, error: String(e) });
+				log.warn("enqueue failed", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(e) });
 				return "retry";
 			}
 		};
-		const routed = routeSessionKey(ev.route, ev.agent);
+		const routed = routeSessionKey(ev.route, agentId);
 		if (routed) {
 			const r = await enqueue(routed, true);
 			if (r !== "missing") return r;
@@ -166,14 +169,19 @@ export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySe
 	return undefined;
 }
 
-function parseConfig(raw: unknown): Config | string {
+export function parseConfig(raw: unknown): Config | string {
 	const c = raw as Partial<Config> | undefined;
 	if (!c || typeof c.url !== "string" || !/^https?:\/\//.test(c.url)) return "url must be an http(s) URL";
 	if (!Array.isArray(c.identities) || c.identities.length === 0) return "identities must list at least one agent";
+	const seen = new Set<string>();
 	for (const i of c.identities) {
 		if (typeof i?.agent !== "string" || !i.agent || typeof i.token !== "string" || !i.token) {
 			return "each identity needs an agent and a resolved token";
 		}
+		if (i.agentId !== undefined && (typeof i.agentId !== "string" || !i.agentId)) return `agentId of ${i.agent} must be a non-empty string`;
+		// Two loops on one mailbox would share its cursor and queue.
+		if (seen.has(i.agent)) return `identity ${i.agent} is listed twice`;
+		seen.add(i.agent);
 	}
 	return c as Config;
 }
@@ -191,7 +199,7 @@ export default {
 		if (api.registrationMode && api.registrationMode !== "full") return;
 		const parsed = parseConfig(api.pluginConfig);
 		if (typeof parsed !== "string") {
-			const agents = new Set(parsed.identities.map((i) => i.agent));
+			const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
 			api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
 		}
 		let handle: WakeHandle | undefined;
@@ -214,7 +222,7 @@ export default {
 					// Runs end at "accepted"; OpenClaw itself queues turns per session.
 					maxConcurrent: Number.POSITIVE_INFINITY,
 					log,
-					trigger: makeTrigger(api, log),
+					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent),
 				});
 			},
 			async stop() {

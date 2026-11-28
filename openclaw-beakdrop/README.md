@@ -18,7 +18,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.2.0 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.3.0 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
@@ -31,15 +31,19 @@ openclaw plugins install npm:openclaw-beakdrop@0.2.0 --pin --force --accept-capa
 {
   "url": "https://mail.example.com",
   "identities": [
-    { "agent": "ada", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_ADA_TOKEN" } }
+    { "agent": "ada", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_ADA_TOKEN" } },
+    { "agent": "ada-ops", "agentId": "main", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_OPS_TOKEN" } }
   ]
 }
 ```
 
-- `agent` is both the mailbox identity and the OpenClaw `agentId`.
+- `agent` is the mailbox identity. Each identity keeps its own connection, cursor and queue.
+- `agentId` is the OpenClaw agent that mail to this identity wakes; it defaults to `agent`. Replies are routed back to
+  sessions of that agent. Several identities may wake the same agent; one identity may be listed only once.
 - `token` is that identity's mailbox token; use a SecretRef.
 - The agent also needs the mailbox MCP server configured as `msg`.
 - A token that cannot be resolved stops only this plugin (logged as `not started`), not the Gateway.
+- Versions before 0.3.0 reject `agentId`: remove it from the config before downgrading.
 
 ## Develop
 

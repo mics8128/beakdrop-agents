@@ -45,7 +45,12 @@
             "agent": {
               "type": "string",
               "minLength": 1,
-              "description": "Mailbox identity; also the OpenClaw agentId"
+              "description": "Mailbox identity"
+            },
+            "agentId": {
+              "type": "string",
+              "minLength": 1,
+              "description": "OpenClaw agentId this mailbox wakes; default: agent"
             },
             "token": {
               "type": ["string", "object"],

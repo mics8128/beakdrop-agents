@@ -321,7 +321,7 @@ ${val}` : val;
 }
 
 // src/index.ts
-var VERSION = "0.2.0";
+var VERSION = "0.3.0";
 var ID = "openclaw-beakdrop";
 function prompt(ev) {
   const what = ev.type === "thread.assigned" ? "指派給你" : "新信";
@@ -348,7 +348,7 @@ function routeSessionKey(route, agentId) {
   return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
 }
 var MISSING = /origin is missing/i;
-function makeTrigger(api, log) {
+function makeTrigger(api, log, agentIdOf = (a) => a) {
   return async (ev) => {
     if (ev.external) {
       log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
@@ -358,10 +358,11 @@ function makeTrigger(api, log) {
       log.error("dropping event with unexpected thread id or seq", { agent: ev.agent, event: ev.id });
       return "ok";
     }
+    const agentId = agentIdOf(ev.agent);
     const enqueue = async (sessionKey, routed) => {
       try {
         const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
-          agentId: ev.agent,
+          agentId,
           sessionKey,
           ...routed ? {} : { createIfMissing: true }
         });
@@ -369,7 +370,7 @@ function makeTrigger(api, log) {
         if (!accepted?.ok) {
           if (routed && MISSING.test(String(accepted?.error)))
             return "missing";
-          log.warn("turn not accepted", { agent: ev.agent, thread: ev.thread_id, error: String(accepted?.error) });
+          log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
           return "retry";
         }
         r.settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }), () => {});
@@ -377,11 +378,11 @@ function makeTrigger(api, log) {
       } catch (e) {
         if (routed && MISSING.test(String(e)))
           return "missing";
-        log.warn("enqueue failed", { agent: ev.agent, thread: ev.thread_id, error: String(e) });
+        log.warn("enqueue failed", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(e) });
         return "retry";
       }
     };
-    const routed = routeSessionKey(ev.route, ev.agent);
+    const routed = routeSessionKey(ev.route, agentId);
     if (routed) {
       const r = await enqueue(routed, true);
       if (r !== "missing")
@@ -420,10 +421,16 @@ function parseConfig(raw) {
     return "url must be an http(s) URL";
   if (!Array.isArray(c.identities) || c.identities.length === 0)
     return "identities must list at least one agent";
+  const seen = new Set;
   for (const i of c.identities) {
     if (typeof i?.agent !== "string" || !i.agent || typeof i.token !== "string" || !i.token) {
       return "each identity needs an agent and a resolved token";
     }
+    if (i.agentId !== undefined && (typeof i.agentId !== "string" || !i.agentId))
+      return `agentId of ${i.agent} must be a non-empty string`;
+    if (seen.has(i.agent))
+      return `identity ${i.agent} is listed twice`;
+    seen.add(i.agent);
   }
   return c;
 }
@@ -440,7 +447,7 @@ var src_default = {
       return;
     const parsed = parseConfig(api.pluginConfig);
     if (typeof parsed !== "string") {
-      const agents = new Set(parsed.identities.map((i) => i.agent));
+      const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
       api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
     }
     let handle;
@@ -461,7 +468,7 @@ var src_default = {
           stateFile: join(ctx.stateDir, "beakdrop", `${ID}.json`),
           maxConcurrent: Number.POSITIVE_INFINITY,
           log,
-          trigger: makeTrigger(api, log)
+          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent)
         });
       },
       async stop() {
@@ -475,6 +482,7 @@ export {
   VERSION,
   src_default as default,
   makeTrigger,
+  parseConfig,
   prompt,
   routeFor,
   routeSessionKey,
