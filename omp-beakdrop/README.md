@@ -84,7 +84,7 @@ wake runs.
 ### macOS
 
 ```sh
-omp plugin install omp-beakdrop@0.1.0        # exact version
+omp plugin install omp-beakdrop@0.2.0        # exact version
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600), then:
 bun ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 # without a separate bun, omp's embedded one works:
@@ -109,7 +109,7 @@ curl -fsSL https://omp.sh/install | sh
 # 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
 
 # 3. the plugin and the service
-~/.local/bin/omp plugin install omp-beakdrop@0.1.0
+~/.local/bin/omp plugin install omp-beakdrop@0.2.0
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
 BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 journalctl --user -u dev.beakdrop.omp-beakdrop.service -f
