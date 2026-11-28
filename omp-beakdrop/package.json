@@ -9,7 +9,7 @@
     "url": "git+https://github.com/mics8128/beakdrop-agents.git",
     "directory": "omp-beakdrop"
   },
-  "files": ["src/extension.ts", "src/config.ts", "src/route.ts", "dist/wake.js", "README.md"],
+  "files": ["src/extension.ts", "src/config.ts", "src/route.ts", "dist/wake.js", "README.md", "LICENSE"],
   "omp": {
     "extensions": ["./src/extension.ts"]
   },
