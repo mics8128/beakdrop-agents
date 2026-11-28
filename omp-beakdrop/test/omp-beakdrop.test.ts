@@ -187,9 +187,10 @@ describe("service", () => {
 		expect(u).toContain("WantedBy=default.target\n");
 		expect(() => systemdUnit("/opt/bun\nExecStartPre=/bin/evil", "/x", "/y", {})).toThrow("line breaks");
 		if (process.platform === "linux") {
+			// verify checks that ExecStart exists, so use this runtime and this file rather than the example paths
+			const f = join(dir, "omp-beakdrop.service");
+			writeFileSync(f, systemdUnit(process.execPath, import.meta.path, "/usr/bin", { BEAKDROP_CONFIG: "/x/50%/c.json" }));
 			try {
-				const f = join(dir, "omp-beakdrop.service");
-				writeFileSync(f, u);
 				execFileSync("systemd-analyze", ["verify", "--user", f], { stdio: "pipe" });
 			} catch (e) {
 				if (!String(e).includes("ENOENT")) throw e;
