@@ -1,0 +1,47 @@
+# openclaw-beakdrop
+
+An OpenClaw Gateway plugin. It keeps one connection per agent identity to a Beakdrop mailbox
+(`GET /api/wake/events`, see [PROTOCOL.md](../PROTOCOL.md)) and, when mail arrives, starts a turn for that
+agent in session `msg:<thread_id>`. The agent reads the thread with the mailbox's own MCP server (`msg`).
+
+- Mail from outside senders (`external: true`) never starts a turn; it waits for a person.
+- A turn counts as done once OpenClaw accepts it. OpenClaw resumes interrupted turns after a restart itself.
+- The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
+
+## Install and update
+
+Install an exact version; the same command updates a running Gateway:
+
+```sh
+openclaw plugins install npm:openclaw-beakdrop@0.1.0 --pin --force --accept-capabilities
+```
+
+`openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
+
+## Configure
+
+`plugins.entries.openclaw-beakdrop.config`:
+
+```json
+{
+  "url": "https://mail.example.com",
+  "identities": [
+    { "agent": "ada", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_ADA_TOKEN" } }
+  ]
+}
+```
+
+- `agent` is both the mailbox identity and the OpenClaw `agentId`.
+- `token` is that identity's mailbox token; use a SecretRef.
+- The agent also needs the mailbox MCP server configured as `msg`.
+- A token that cannot be resolved stops only this plugin (logged as `not started`), not the Gateway.
+
+## Develop
+
+```sh
+npm install
+npm run check && npm test
+npm run build   # writes dist/index.js (bundles ../core); commit it with each release
+```
+
+Requires Node 22 or newer; the build uses Bun.
