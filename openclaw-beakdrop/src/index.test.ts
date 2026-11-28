@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import { type EnqueueApi, VERSION, makeTrigger, routeSessionKey, withRoute } from "./index.ts";
+import { type EnqueueApi, VERSION, makeTrigger, parseConfig, routeSessionKey, withRoute } from "./index.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
 const ev = (over: Partial<WakeEvent> = {}): WakeEvent => ({
@@ -89,6 +89,35 @@ test("before_tool_call attaches the calling session as route to mailbox calls an
 	assert.equal(withRoute({ toolName: "exec", params: { command: "ls" } }, ctx, agents), undefined);
 	assert.equal(withRoute({ toolName: "web_fetch", params: { url: "u" } }, ctx, agents), undefined);
 	assert.equal(withRoute({ toolName: "msg__send", params: { body: "x" } }, { agentId: "athena", sessionKey: "agent:athena:main" }, agents), undefined);
+});
+
+test("an identity mapped to another agentId wakes and routes into that agent, not the mailbox name", async () => {
+	const { api, calls } = fakeApi(async () => ({ ok: true }));
+	const trigger = makeTrigger(api, quiet, (agent) => (agent === "ada-ops" ? "main" : agent));
+	assert.equal(await trigger(ev({ agent: "ada-ops" })), "ok");
+	assert.equal(await trigger(ev({ agent: "ada-ops", route: "openclaw:agent:main:telegram:direct:1" })), "ok");
+	// a route under the mailbox name is not a session of the mapped agent
+	assert.equal(await trigger(ev({ agent: "ada-ops", route: "openclaw:agent:ada-ops:main" })), "ok");
+	assert.equal(await trigger(ev()), "ok"); // unmapped identity keeps its own name
+	assert.deepEqual(
+		calls.map((c) => c.opts),
+		[
+			{ agentId: "main", sessionKey: "msg:T01abc", createIfMissing: true },
+			{ agentId: "main", sessionKey: "agent:main:telegram:direct:1" },
+			{ agentId: "main", sessionKey: "msg:T01abc", createIfMissing: true },
+			{ agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true },
+		],
+	);
+});
+
+test("config: agentId is optional and non-empty, an identity is listed once", () => {
+	const id = (over: object) => ({ agent: "ada", token: "t", ...over });
+	const ok = { url: "https://m.example.com", identities: [id({}), id({ agent: "ops", agentId: "main" })] };
+	assert.deepEqual(parseConfig(ok), ok);
+	assert.equal(typeof parseConfig({ ...ok, identities: [id({ agentId: "" })] }), "string");
+	assert.equal(typeof parseConfig({ ...ok, identities: [id({}), id({ agentId: "main" })] }), "string");
+	// two mailboxes may wake the same agent
+	assert.equal(typeof parseConfig({ ...ok, identities: [id({ agentId: "main" }), id({ agent: "ops", agentId: "main" })] }), "object");
 });
 
 test("not accepted or throwing means retry", async () => {
