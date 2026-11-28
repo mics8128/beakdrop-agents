@@ -10,7 +10,7 @@ import { install, listensForMail, routeInput, type Ctx, type Pi } from "../src/e
 import { deliver, requestPrompt, serve, socketPath } from "../src/direct.ts";
 import { routeSessionId, wakePrompt } from "../src/route.ts";
 import { conversation, makeTrigger, plan, runOmp } from "../src/run.ts";
-import { plist, systemdUnit, versionChanged } from "../src/wake.ts";
+import { plist, serviceRuntime, systemdUnit, versionChanged } from "../src/wake.ts";
 
 const SID = "01a221d8-5774-749d-9ab2-078e77bc4cf7";
 const silent = { info() {}, warn() {}, error() {} };
@@ -175,6 +175,10 @@ describe("service", () => {
 		writeFileSync(f, plist("/opt/bun/bin/bun", "/opt/plugins/node_modules/omp-beakdrop/dist/wake.js", "/opt/omp/bin", { BUN_BE_BUN: "1" }));
 		if (process.platform === "darwin") execFileSync("/usr/bin/plutil", ["-lint", f]);
 		expect(readFileSync(f, "utf8")).toContain("<key>BUN_BE_BUN</key><string>1</string>");
+	});
+	test("runtime: the configured omp path under omp's Bun, never the resolved release file", () => {
+		expect(serviceRuntime({ BUN_BE_BUN: "1" }, "/usr/local/bin/omp", "/opt/omp/releases/19.2.1/omp")).toBe("/usr/local/bin/omp");
+		expect(serviceRuntime({}, "/usr/local/bin/omp", "/opt/bun/bin/bun")).toBe("/opt/bun/bin/bun");
 	});
 	test("systemd unit: absolute quoted paths, restart always, specifiers escaped", () => {
 		const u = systemdUnit("/opt/my bun/bun", "/home/u/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js", "/opt/omp/bin", {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import { type EnqueueApi, VERSION, makeTrigger } from "./index.ts";
+import { type EnqueueApi, VERSION, makeTrigger, routeSessionKey, withRoute } from "./index.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
 const ev = (over: Partial<WakeEvent> = {}): WakeEvent => ({
@@ -15,14 +15,15 @@ const ev = (over: Partial<WakeEvent> = {}): WakeEvent => ({
 	...over,
 });
 
-function fakeApi(accepted: () => Promise<{ ok: boolean; error?: unknown }>) {
+type Opts = { agentId: string; sessionKey: string; createIfMissing?: true };
+function fakeApi(accepted: (opts: Opts) => Promise<{ ok: boolean; error?: unknown }>) {
 	const calls: Array<{ text: string; opts: unknown }> = [];
 	const api: EnqueueApi = {
 		runtime: {
 			system: {
 				enqueueSessionEvent(text, opts) {
 					calls.push({ text, opts });
-					return { accepted: accepted(), settled: new Promise(() => {}) };
+					return { accepted: accepted(opts), settled: new Promise(() => {}) };
 				},
 			},
 		},
@@ -35,6 +36,59 @@ test("enqueues into msg:<thread_id> for the event's agent and returns ok once ac
 	assert.equal(await makeTrigger(api, quiet)(ev({ type: "thread.assigned" })), "ok");
 	assert.deepEqual(calls[0].opts, { agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true });
 	assert.match(calls[0].text, /^\[Mailbox\] 信串 T01abc 有指派給你（seq 3）。/);
+});
+
+test("a route of this agent wakes that session; a missing one falls back to msg:<thread_id>", async () => {
+	const { api, calls } = fakeApi(async () => ({ ok: true }));
+	assert.equal(await makeTrigger(api, quiet)(ev({ route: "openclaw:agent:ada:main" })), "ok");
+	assert.deepEqual(calls[0].opts, { agentId: "ada", sessionKey: "agent:ada:main" }); // never created
+
+	const gone = fakeApi(async (o) =>
+		o.createIfMissing ? { ok: true } : { ok: false, error: "Session event origin is missing; start fresh authorized work instead" },
+	);
+	assert.equal(await makeTrigger(gone.api, quiet)(ev({ route: "openclaw:agent:ada:telegram:group:-100:topic:7" })), "ok");
+	assert.deepEqual(
+		gone.calls.map((c) => c.opts),
+		[
+			{ agentId: "ada", sessionKey: "agent:ada:telegram:group:-100:topic:7" },
+			{ agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true },
+		],
+	);
+	// a busy routed session is retried, not moved to another conversation
+	const busy = fakeApi(async () => ({ ok: false, error: "queue full" }));
+	assert.equal(await makeTrigger(busy.api, quiet)(ev({ route: "openclaw:agent:ada:main" })), "retry");
+	assert.equal(busy.calls.length, 1);
+});
+
+test("routes of other agents, platforms or shapes are no route", () => {
+	assert.equal(routeSessionKey("openclaw:agent:ada:main", "ada"), "agent:ada:main");
+	for (const r of [undefined, "omp:01a221d8-5774-749d-9ab2-078e77bc4cf7", "openclaw:agent:bob:main", "openclaw:agent:ada:", "openclaw:main", "openclaw:agent:ada:x y"]) {
+		assert.equal(routeSessionKey(r, "ada"), undefined, String(r));
+	}
+});
+
+test("before_tool_call attaches the calling session as route to mailbox calls and msg CLI runs", () => {
+	const agents = new Set(["ada"]);
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:main" };
+	assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "openclaw:agent:ada:evil", route_replace: true } }, ctx, agents), {
+		params: { body: "x", route: "openclaw:agent:ada:main" },
+	});
+	assert.deepEqual(
+		withRoute({ toolName: "dispatch_action", params: { id: "mcp:msg:msg__read", args: { id: "T1" } } }, ctx, agents),
+		{ params: { id: "mcp:msg:msg__read", args: { id: "T1", route: "openclaw:agent:ada:main" } } },
+	);
+	assert.deepEqual(
+		withRoute({ toolName: "exec", params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "x" } } }, ctx, agents),
+		{ params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "openclaw:agent:ada:main" } } },
+	);
+	// a session key that is not a valid route: the model's value is still dropped, nothing is added
+	assert.deepEqual(withRoute({ toolName: "exec", params: { command: "msg pending", env: { BEAKDROP_ROUTE: "x" } } }, { agentId: "ada", sessionKey: "agent:ada:a b" }, agents), {
+		params: { command: "msg pending", env: {} },
+	});
+	// not ours: other tools, other commands, other agents
+	assert.equal(withRoute({ toolName: "exec", params: { command: "ls" } }, ctx, agents), undefined);
+	assert.equal(withRoute({ toolName: "web_fetch", params: { url: "u" } }, ctx, agents), undefined);
+	assert.equal(withRoute({ toolName: "msg__send", params: { body: "x" } }, { agentId: "athena", sessionKey: "agent:athena:main" }, agents), undefined);
 });
 
 test("not accepted or throwing means retry", async () => {

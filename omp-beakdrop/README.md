@@ -84,7 +84,7 @@ wake runs.
 ### macOS
 
 ```sh
-omp plugin install omp-beakdrop@0.2.1        # exact version
+omp plugin install omp-beakdrop@0.2.2        # exact version
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600), then:
 bun ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 # without a separate bun, omp's embedded one works:
@@ -109,13 +109,15 @@ curl -fsSL https://omp.sh/install | sh
 # 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
 
 # 3. the plugin and the service
-~/.local/bin/omp plugin install omp-beakdrop@0.2.1
+~/.local/bin/omp plugin install omp-beakdrop@0.2.2
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
 BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 journalctl --user -u dev.beakdrop.omp-beakdrop.service -f
 ```
 
-`install-agent` writes `~/.config/systemd/user/dev.beakdrop.omp-beakdrop.service` (absolute runtime and script paths,
+`install-agent` writes `~/.config/systemd/user/dev.beakdrop.omp-beakdrop.service` (absolute runtime and script paths;
+with `BUN_BE_BUN=1` the runtime is the config's `omp` path as written, so a symlink that later points to a new omp
+release keeps working;
 `Restart=always`, output in the journal), then runs `systemctl --user daemon-reload`, `enable` and `restart`. After
 an update the service exits by itself and systemd starts the new version 30 seconds later. `uninstall-agent` runs
 `disable --now` and removes the unit.

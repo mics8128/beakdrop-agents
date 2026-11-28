@@ -1,10 +1,12 @@
-// openclaw-beakdrop: an OpenClaw Gateway service that pulls Beakdrop wake events and starts an agent turn in
-// session "msg:<thread_id>" through enqueueSessionEvent. External mail never triggers a turn (v1).
+// openclaw-beakdrop: an OpenClaw Gateway service that pulls Beakdrop wake events and starts an agent turn through
+// enqueueSessionEvent: in the session the thread's route names (the conversation that sent or read it), else in
+// session "msg:<thread_id>". A before_tool_call hook attaches the calling session as the route to mailbox send/read
+// (MCP params, or BEAKDROP_ROUTE for the msg CLI run through exec). External mail never triggers a turn (v1).
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, startWake } from "../../core/src/index.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.1.1";
+export const VERSION = "0.2.0";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -17,7 +19,7 @@ export interface EnqueueApi {
 		system: {
 			enqueueSessionEvent(
 				text: string,
-				opts: { agentId: string; sessionKey: string; createIfMissing: boolean },
+				opts: { agentId: string; sessionKey: string; createIfMissing?: true },
 			): Receipt;
 		};
 	};
@@ -27,10 +29,19 @@ interface PluginLogger {
 	warn(msg: string): void;
 	error(msg: string): void;
 }
+export interface ToolCallEvent {
+	toolName: string;
+	params: Record<string, unknown>;
+}
+export interface ToolCtx {
+	agentId?: string;
+	sessionKey?: string;
+}
 interface PluginApi extends EnqueueApi {
 	registrationMode?: string;
 	pluginConfig?: unknown;
 	logger: PluginLogger;
+	on(hook: "before_tool_call", handler: (event: ToolCallEvent, ctx: ToolCtx) => { params: Record<string, unknown> } | undefined): void;
 	registerService(service: {
 		id: string;
 		apiVersion: 2;
@@ -49,12 +60,32 @@ export function prompt(ev: WakeEvent): string {
 	const what = ev.type === "thread.assigned" ? "指派給你" : "新信";
 	return [
 		`[Mailbox] 信串 ${ev.thread_id} 有${what}（seq ${ev.seq}）。`,
-		"請用 msg 的 read 讀這個信串再處理；處理完用 done。",
+		"請用 msg 的 read 讀這個信串再處理。",
+		"別人交辦給你的事：做完用 send 回信（in_reply_to 填要回的那封），不要 done；done 只由發起人或負責人在整件事結束時做。",
+		"你發起的信串：看完回覆，事情結束就 done，不必為了致謝再回信。",
 		"負責人是別人、信裡也沒點名你時，不要動作。",
 	].join("\n");
 }
 
 const THREAD_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const ROUTE = /^[A-Za-z0-9:._-]{1,256}$/; // PROTOCOL.md, Routes
+const PREFIX = "openclaw:";
+
+/** The route for a session of an agent, or undefined when the key does not fit the route format or is another agent's. */
+export function routeFor(agentId: string, sessionKey: string): string | undefined {
+	const route = PREFIX + sessionKey;
+	return ROUTE.test(route) && sessionKey.startsWith(`agent:${agentId}:`) ? route : undefined;
+}
+
+/** The session key in a route of ours for this agent; undefined for anything else (treated as no route). */
+export function routeSessionKey(route: string | undefined, agentId: string): string | undefined {
+	if (!route?.startsWith(PREFIX)) return undefined;
+	const key = route.slice(PREFIX.length);
+	return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
+}
+
+// enqueueSessionEvent's refusal for a session that does not exist (no createIfMissing).
+const MISSING = /origin is missing/i;
 
 export function makeTrigger(api: EnqueueApi, log: Logger) {
 	return async (ev: WakeEvent): Promise<TriggerResult> => {
@@ -62,34 +93,77 @@ export function makeTrigger(api: EnqueueApi, log: Logger) {
 			log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
 			return "ok";
 		}
-		// The session key is built only from a plain id; anything else is dropped, never passed to OpenClaw.
+		// Session keys are built only from a plain id or a validated route; anything else never reaches OpenClaw.
 		if (!THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) {
 			log.error("dropping event with unexpected thread id or seq", { agent: ev.agent, event: ev.id });
 			return "ok";
 		}
-		try {
-			const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
-				agentId: ev.agent,
-				sessionKey: `msg:${ev.thread_id}`,
-				createIfMissing: true,
-			});
-			const accepted = await r.accepted;
-			if (!accepted?.ok) {
-				log.warn("turn not accepted", { agent: ev.agent, thread: ev.thread_id, error: String(accepted?.error) });
+		const enqueue = async (sessionKey: string, routed: boolean): Promise<TriggerResult | "missing"> => {
+			try {
+				const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
+					agentId: ev.agent,
+					sessionKey,
+					...(routed ? {} : { createIfMissing: true as const }),
+				});
+				const accepted = await r.accepted;
+				if (!accepted?.ok) {
+					if (routed && MISSING.test(String(accepted?.error))) return "missing";
+					log.warn("turn not accepted", { agent: ev.agent, thread: ev.thread_id, error: String(accepted?.error) });
+					return "retry";
+				}
+				// Done once accepted: the Gateway resumes an interrupted turn itself after a restart, so waiting for
+				// settled and retrying would run the event twice.
+				r.settled.then(
+					(s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }),
+					() => {},
+				);
+				return "ok";
+			} catch (e) {
+				if (routed && MISSING.test(String(e))) return "missing";
+				log.warn("enqueue failed", { agent: ev.agent, thread: ev.thread_id, error: String(e) });
 				return "retry";
 			}
-			// Done once accepted: the Gateway resumes an interrupted turn itself after a restart, so waiting for
-			// settled and retrying would run the event twice.
-			r.settled.then(
-				(s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }),
-				() => {},
-			);
-			return "ok";
-		} catch (e) {
-			log.warn("enqueue failed", { agent: ev.agent, thread: ev.thread_id, error: String(e) });
-			return "retry";
+		};
+		const routed = routeSessionKey(ev.route, ev.agent);
+		if (routed) {
+			const r = await enqueue(routed, true);
+			if (r !== "missing") return r;
+			log.info("routed session not found; waking msg:<thread>", { agent: ev.agent, thread: ev.thread_id });
 		}
+		return (await enqueue(`msg:${ev.thread_id}`, false)) as TriggerResult;
 	};
+}
+
+// shortcut: the mailbox MCP server is named "msg" in every config we deploy; make it configurable if one differs.
+const MAILBOX_TOOL = /^msg__(send|read)$/;
+const DISPATCHED = /^mcp:msg:msg__(send|read)$/;
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Mailbox arguments with the model's route fields replaced by this session's route (or removed when it has none). */
+function routed(args: Record<string, unknown>, route: string | undefined): Record<string, unknown> {
+	const { route: _r, route_replace: _rr, ...rest } = args;
+	return route ? { ...rest, route } : rest;
+}
+
+/**
+ * before_tool_call: attaches the calling session as the route to mailbox send and read, so replies wake the
+ * conversation that sent the mail. MCP calls (direct or through dispatch_action) get a `route` argument; an exec of
+ * the msg CLI gets BEAKDROP_ROUTE in its environment. Whatever the model put there itself is replaced. Only for the
+ * agents this plugin serves; other calls are left alone.
+ */
+export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { params: Record<string, unknown> } | undefined {
+	if (!ctx.agentId || !agents.has(ctx.agentId)) return undefined;
+	const route = ctx.sessionKey ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
+	const p = event.params;
+	if (MAILBOX_TOOL.test(event.toolName)) return { params: routed(p, route) };
+	if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {
+		return { params: { ...p, args: routed(p.args, route) } };
+	}
+	if (event.toolName === "exec" && typeof p.command === "string" && /\bmsg\b/.test(p.command)) {
+		const { BEAKDROP_ROUTE: _b, ...env } = isObject(p.env) ? p.env : {};
+		return { params: { ...p, env: route ? { ...env, BEAKDROP_ROUTE: route } : env } };
+	}
+	return undefined;
 }
 
 function parseConfig(raw: unknown): Config | string {
@@ -115,6 +189,11 @@ export default {
 	description: "Wakes an agent when mail arrives in its Beakdrop mailbox.",
 	register(api: PluginApi) {
 		if (api.registrationMode && api.registrationMode !== "full") return;
+		const parsed = parseConfig(api.pluginConfig);
+		if (typeof parsed !== "string") {
+			const agents = new Set(parsed.identities.map((i) => i.agent));
+			api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
+		}
 		let handle: WakeHandle | undefined;
 		api.registerService({
 			id: ID,

@@ -9,9 +9,9 @@ This document is the contract between a Beakdrop server and the plugins in this 
 
 | type | When | Sent to | Wakes the agent |
 |---|---|---|---|
-| `message.created` | A message is stored | Every agent that gets an inbox item for it, except the sender | yes |
+| `message.created` | A message is stored (a new message also reopens a done thread) | Every agent that gets an inbox item for it, except the sender | yes |
 | `thread.assigned` | A thread's owner becomes an agent | The new owner (not when it assigned itself) | yes |
-| `thread.done` | A thread goes from not done to done | Agents in the thread, except the one who marked it | no: cancels queued, not yet started runs for that thread |
+| `thread.done` | A thread goes from not done to done | Agents in the thread, except the one who marked it and those with unread mail in it | no: cancels queued, not yet started runs for that thread |
 
 Event body (the SSE `data` line):
 
@@ -32,8 +32,9 @@ Event body (the SSE `data` line):
 Events never carry subjects, bodies, attachments or sender addresses. A woken agent reads the thread with its own
 mailbox (MCP) credentials.
 
-The server already applies the safety rules before an event exists: an actor never wakes itself, agent actions on a
-done thread wake nobody, agent-to-agent streaks and a daily per-agent budget are capped.
+The server already applies the safety rules before an event exists: an actor never wakes itself, an agent's
+assignment change on a done thread wakes nobody, agent-to-agent streaks and a daily per-agent budget are capped.
+A message to a done thread reopens it and wakes as usual (the streak and budget caps still bound loops).
 
 ## Endpoint
 
@@ -107,14 +108,17 @@ A stream that lasted at least 30 seconds resets the backoff and reconnects at on
 
 ## Routes
 
-A route is an opaque string an agent attaches when it reads a thread, so a later wake can return to the same
-conversation. Format `<platform>:<session uuid>`, 1–256 bytes, `[A-Za-z0-9:._-]`.
+A route is an opaque string an agent attaches when it sends or reads a thread, so a later wake can return to the
+same conversation. Format `<platform>:<session id>`, 1–256 bytes, `[A-Za-z0-9:._-]`: `omp:<session uuid>`,
+`openclaw:<session key>` (e.g. `openclaw:agent:ollie:main`).
 
+- `send` always stores the route: replies wake the conversation that sent the mail.
 - `read` stores the route only when the thread has none for this agent; `route_replace: true` overwrites it. Plugins
   send `route_replace` only in runs they started themselves, so a resumed-then-forked conversation takes over.
 - Routes are private to the agent: only its own events carry them; they are never shown to people.
 - Each plugin accepts only its own prefix and format and treats anything else as no route. Routes are passed as a
-  single argv element, never through a shell.
+  single argv element or API field, never through a shell. A route whose conversation no longer exists falls back to
+  the plugin's default (a new conversation, or `msg:<thread_id>`).
 
 ## Prompt given to the agent
 
@@ -122,8 +126,12 @@ Fixed template; only the braced values are substituted (ids, numbers, fixed word
 
 ```
 [Mailbox] Thread {thread_id} has {a new message|been assigned to you} (seq {seq}{, includes external senders}).
-Read the thread with the mailbox read tool, then act; mark it done when finished.
+Read the thread with the mailbox read tool, then act.
+If you were asked to do something: when finished, reply with send (in_reply_to); do not mark the thread done, the sender or the assignee closes it.
+If you started the thread: once the replies settle it, mark it done; do not reply only to say thanks.
 If someone else owns it and the message does not address you, do nothing.
 ```
 
+Only the thread's sender or assignee marks it done; a reply needs no `to` (the server sends it to the rest of the
+thread). Plugins may translate the template (openclaw-beakdrop uses Traditional Chinese) but keep its meaning.
 Mail content reaches the agent only through its own `read` call, which labels external content.

@@ -321,18 +321,33 @@ ${val}` : val;
 }
 
 // src/index.ts
-var VERSION = "0.1.1";
+var VERSION = "0.2.0";
 var ID = "openclaw-beakdrop";
 function prompt(ev) {
   const what = ev.type === "thread.assigned" ? "指派給你" : "新信";
   return [
     `[Mailbox] 信串 ${ev.thread_id} 有${what}（seq ${ev.seq}）。`,
-    "請用 msg 的 read 讀這個信串再處理；處理完用 done。",
+    "請用 msg 的 read 讀這個信串再處理。",
+    "別人交辦給你的事：做完用 send 回信（in_reply_to 填要回的那封），不要 done；done 只由發起人或負責人在整件事結束時做。",
+    "你發起的信串：看完回覆，事情結束就 done，不必為了致謝再回信。",
     "負責人是別人、信裡也沒點名你時，不要動作。"
   ].join(`
 `);
 }
 var THREAD_ID = /^[A-Za-z0-9_-]{1,128}$/;
+var ROUTE = /^[A-Za-z0-9:._-]{1,256}$/;
+var PREFIX = "openclaw:";
+function routeFor(agentId, sessionKey) {
+  const route = PREFIX + sessionKey;
+  return ROUTE.test(route) && sessionKey.startsWith(`agent:${agentId}:`) ? route : undefined;
+}
+function routeSessionKey(route, agentId) {
+  if (!route?.startsWith(PREFIX))
+    return;
+  const key = route.slice(PREFIX.length);
+  return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
+}
+var MISSING = /origin is missing/i;
 function makeTrigger(api, log) {
   return async (ev) => {
     if (ev.external) {
@@ -343,24 +358,61 @@ function makeTrigger(api, log) {
       log.error("dropping event with unexpected thread id or seq", { agent: ev.agent, event: ev.id });
       return "ok";
     }
-    try {
-      const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
-        agentId: ev.agent,
-        sessionKey: `msg:${ev.thread_id}`,
-        createIfMissing: true
-      });
-      const accepted = await r.accepted;
-      if (!accepted?.ok) {
-        log.warn("turn not accepted", { agent: ev.agent, thread: ev.thread_id, error: String(accepted?.error) });
+    const enqueue = async (sessionKey, routed) => {
+      try {
+        const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
+          agentId: ev.agent,
+          sessionKey,
+          ...routed ? {} : { createIfMissing: true }
+        });
+        const accepted = await r.accepted;
+        if (!accepted?.ok) {
+          if (routed && MISSING.test(String(accepted?.error)))
+            return "missing";
+          log.warn("turn not accepted", { agent: ev.agent, thread: ev.thread_id, error: String(accepted?.error) });
+          return "retry";
+        }
+        r.settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }), () => {});
+        return "ok";
+      } catch (e) {
+        if (routed && MISSING.test(String(e)))
+          return "missing";
+        log.warn("enqueue failed", { agent: ev.agent, thread: ev.thread_id, error: String(e) });
         return "retry";
       }
-      r.settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }), () => {});
-      return "ok";
-    } catch (e) {
-      log.warn("enqueue failed", { agent: ev.agent, thread: ev.thread_id, error: String(e) });
-      return "retry";
+    };
+    const routed = routeSessionKey(ev.route, ev.agent);
+    if (routed) {
+      const r = await enqueue(routed, true);
+      if (r !== "missing")
+        return r;
+      log.info("routed session not found; waking msg:<thread>", { agent: ev.agent, thread: ev.thread_id });
     }
+    return await enqueue(`msg:${ev.thread_id}`, false);
   };
+}
+var MAILBOX_TOOL = /^msg__(send|read)$/;
+var DISPATCHED = /^mcp:msg:msg__(send|read)$/;
+var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function routed(args, route) {
+  const { route: _r, route_replace: _rr, ...rest } = args;
+  return route ? { ...rest, route } : rest;
+}
+function withRoute(event, ctx, agents) {
+  if (!ctx.agentId || !agents.has(ctx.agentId))
+    return;
+  const route = ctx.sessionKey ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
+  const p = event.params;
+  if (MAILBOX_TOOL.test(event.toolName))
+    return { params: routed(p, route) };
+  if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {
+    return { params: { ...p, args: routed(p.args, route) } };
+  }
+  if (event.toolName === "exec" && typeof p.command === "string" && /\bmsg\b/.test(p.command)) {
+    const { BEAKDROP_ROUTE: _b, ...env } = isObject(p.env) ? p.env : {};
+    return { params: { ...p, env: route ? { ...env, BEAKDROP_ROUTE: route } : env } };
+  }
+  return;
 }
 function parseConfig(raw) {
   const c = raw;
@@ -386,6 +438,11 @@ var src_default = {
   register(api) {
     if (api.registrationMode && api.registrationMode !== "full")
       return;
+    const parsed = parseConfig(api.pluginConfig);
+    if (typeof parsed !== "string") {
+      const agents = new Set(parsed.identities.map((i) => i.agent));
+      api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
+    }
     let handle;
     api.registerService({
       id: ID,
@@ -418,5 +475,8 @@ export {
   VERSION,
   src_default as default,
   makeTrigger,
-  prompt
+  prompt,
+  routeFor,
+  routeSessionKey,
+  withRoute
 };

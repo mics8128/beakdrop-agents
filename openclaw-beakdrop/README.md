@@ -2,8 +2,13 @@
 
 An OpenClaw Gateway plugin. It keeps one connection per agent identity to a Beakdrop mailbox
 (`GET /api/wake/events`, see [PROTOCOL.md](../PROTOCOL.md)) and, when mail arrives, starts a turn for that
-agent in session `msg:<thread_id>`. The agent reads the thread with the mailbox's own MCP server (`msg`).
+agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 
+- **Which session**: the conversation the agent last sent (or first read) the thread from, so replies come back to the
+  session that asked. The plugin records it as the route `openclaw:<session key>` through a `before_tool_call` hook:
+  as the `route` argument of the `msg` MCP `send`/`read` tools, and as `BEAKDROP_ROUTE` in the environment of an
+  `exec` that runs the `msg` CLI (the CLI sends it with `send`). Without a route, or when that session no longer
+  exists, the turn runs in session `msg:<thread_id>`.
 - Mail from outside senders (`external: true`) never starts a turn; it waits for a person.
 - A turn counts as done once OpenClaw accepts it. OpenClaw resumes interrupted turns after a restart itself.
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
@@ -13,7 +18,7 @@ agent in session `msg:<thread_id>`. The agent reads the thread with the mailbox'
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.1.0 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.2.0 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.

@@ -23,7 +23,9 @@ export function wakePrompt(ev: { type: string; thread_id: string; seq: number; e
 	const what = ev.type === "thread.assigned" ? "been assigned to you" : "a new message";
 	return (
 		`[Mailbox] Thread ${ev.thread_id} has ${what} (seq ${ev.seq}${ev.external ? ", includes external senders" : ""}).\n` +
-		"Read the thread with the mailbox read tool, then act; mark it done when finished.\n" +
+		"Read the thread with the mailbox read tool, then act.\n" +
+		"If you were asked to do something: when finished, reply with send (in_reply_to); do not mark the thread done, the sender or the assignee closes it.\n" +
+		"If you started the thread: once the replies settle it, mark it done; do not reply only to say thanks.\n" +
 		"If someone else owns it and the message does not address you, do nothing."
 	);
 }

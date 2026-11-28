@@ -114,13 +114,22 @@ function systemctl(...args: string[]): void {
 	execFileSync("systemctl", ["--user", ...args], { stdio: "inherit" });
 }
 
+/**
+ * The runtime the service runs on. Under omp's embedded Bun (BUN_BE_BUN) it is the configured omp path, not
+ * process.execPath: Bun resolves that to the real file (e.g. /opt/omp/releases/<ver>/omp), which would pin the unit to
+ * one omp release and break it once that release is removed.
+ */
+export function serviceRuntime(env: Record<string, string>, omp: string, execPath = process.execPath): string {
+	return env.BUN_BE_BUN ? omp : execPath;
+}
+
 function installAgent(): void {
 	const cfg = loadConfig(); // fail here, not in launchd or systemd, when the config is wrong
 	// Carried into the service: omp's embedded Bun as the runtime, and a non-default config path.
 	const extraEnv = Object.fromEntries(
 		(["BUN_BE_BUN", "BEAKDROP_CONFIG"] as const).flatMap(k => (process.env[k] ? [[k, process.env[k]!]] : [])),
 	);
-	const args = [process.execPath, resolve(process.argv[1]!), dirname(cfg.omp), extraEnv] as const;
+	const args = [serviceRuntime(extraEnv, cfg.omp), resolve(process.argv[1]!), dirname(cfg.omp), extraEnv] as const;
 	if (process.platform === "linux") {
 		mkdirSync(dirname(UNIT), { recursive: true });
 		writeFileSync(UNIT, systemdUnit(...args));
