@@ -68,8 +68,8 @@ points elsewhere.
 | `identities[].agent` | required | Agent identity |
 | `identities[].token` or `tokenFile` | one of them | The identity's token (the same token as its MCP entry), or an absolute path to a file holding it (mode 600, refused if others can read it) |
 | `identities[].mcpServer` | `msg` | Name of this mailbox in your omp MCP config. Its `command`, if any, must be an absolute path |
-| `identities[].roots` | required | Resume only sessions whose cwd is under one of these; new conversations start in the first |
-| `identities[].tools` | see above | Built-in omp tools allowed per policy |
+| `identities[].roots` | required | Resume only sessions whose cwd is under one of these; new conversations start in the first. Do not make the first one your home directory: omp runs a session started there in `/tmp`, which other users can write to |
+| `identities[].tools` | see above | Built-in omp tools allowed per policy. Only tools a print run has: `lsp` (runs use `--no-lsp`) and tools your omp lacks make every run fail |
 | `maxConcurrent` | `2` | Runs at once on this machine |
 | `maxTime` | `1800` | Seconds per run (`omp --max-time`) |
 | `stateFile` | `~/.local/state/beakdrop/omp-beakdrop.json` | Cursor and queue; the policy overlays are written next to it |
