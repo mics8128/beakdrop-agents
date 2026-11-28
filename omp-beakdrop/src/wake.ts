@@ -1,8 +1,8 @@
 // omp-beakdrop wake service. Bundled into dist/wake.js (core included, no lazy imports), so replacing the package
 // directory during an upgrade does not break the running process.
-//   run              pull wake events and start omp runs (what launchd runs)
-//   install-agent    write the LaunchAgent plist and load it
-//   uninstall-agent  unload it and remove the plist
+//   run              pull wake events and start omp runs (what launchd or systemd runs)
+//   install-agent    macOS: write the LaunchAgent plist and load it; Linux: write a systemd user unit and start it
+//   uninstall-agent  stop it and remove the plist or unit
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -15,6 +15,8 @@ import { conversation, makeTrigger } from "./run.ts";
 export const LABEL = "dev.beakdrop.omp-beakdrop";
 const PLIST = join(homedir(), "Library", "LaunchAgents", `${LABEL}.plist`);
 const LOG_FILE = join(homedir(), "Library", "Logs", "beakdrop", "omp-beakdrop.log");
+const UNIT_NAME = `${LABEL}.service`;
+const UNIT = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user", UNIT_NAME);
 
 const line = (level: string) => (msg: string, fields?: Record<string, unknown>) =>
 	console.log(JSON.stringify({ time: new Date().toISOString(), level, msg, ...fields }));
@@ -47,12 +49,18 @@ async function run(): Promise<void> {
 	log.info("started", { version: pkg.version, identities: cfg.identities.map(i => i.agent) });
 	await handle.done;
 	log.info("stopped", { version: pkg.version });
-	process.exit(0); // launchd (KeepAlive) starts the installed version again
+	process.exit(0); // launchd (KeepAlive) or systemd (Restart=always) starts the installed version again
+}
+
+/** The service's environment: PATH with omp's and the runtime's directories first, plus carried variables. */
+function serviceEnv(runtime: string, ompDir: string, extraEnv: Record<string, string>): Record<string, string> {
+	const path = [ompDir, dirname(runtime), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+	return { PATH: [...new Set(path)].join(":"), ...extraEnv };
 }
 
 /** LaunchAgent plist: absolute runtime and script paths; the script path holds no version number. */
 export function plist(runtime: string, script: string, ompDir: string, extraEnv: Record<string, string>): string {
-	const env = { PATH: [...new Set([ompDir, dirname(runtime), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(":"), ...extraEnv };
+	const env = serviceEnv(runtime, ompDir, extraEnv);
 	const str = (s: string) => `<string>${s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</string>`;
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -72,19 +80,60 @@ export function plist(runtime: string, script: string, ompDir: string, extraEnv:
 `;
 }
 
+/** A double-quoted systemd unit value; `%` is a specifier and `$` (in ExecStart) a variable, so both are escaped. */
+function unitQuote(s: string, exec: boolean): string {
+	if (/[\0\n\r]/.test(s)) throw new Error(`unit values cannot contain line breaks: ${JSON.stringify(s)}`);
+	let q = s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+	if (exec) q = q.replace(/\$/g, "$$$$");
+	return `"${q}"`;
+}
+
+/** systemd user unit: absolute runtime and script paths, restarted after any exit; output goes to the journal. */
+export function systemdUnit(runtime: string, script: string, ompDir: string, extraEnv: Record<string, string>): string {
+	const env = serviceEnv(runtime, ompDir, extraEnv);
+	return `[Unit]
+Description=Beakdrop wake service for omp
+
+[Service]
+Type=exec
+ExecStart=${[runtime, script, "run"].map(s => unitQuote(s, true)).join(" ")}
+${Object.entries(env).map(([k, v]) => `Environment=${unitQuote(`${k}=${v}`, false)}`).join("\n")}
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+`;
+}
+
 function launchctl(...args: string[]): void {
 	execFileSync("/bin/launchctl", args, { stdio: "inherit" });
 }
 
+function systemctl(...args: string[]): void {
+	execFileSync("systemctl", ["--user", ...args], { stdio: "inherit" });
+}
+
 function installAgent(): void {
-	const cfg = loadConfig(); // fail here, not in launchd, when the config is wrong
-	mkdirSync(dirname(PLIST), { recursive: true });
-	mkdirSync(dirname(LOG_FILE), { recursive: true });
+	const cfg = loadConfig(); // fail here, not in launchd or systemd, when the config is wrong
 	// Carried into the service: omp's embedded Bun as the runtime, and a non-default config path.
 	const extraEnv = Object.fromEntries(
 		(["BUN_BE_BUN", "BEAKDROP_CONFIG"] as const).flatMap(k => (process.env[k] ? [[k, process.env[k]!]] : [])),
 	);
-	writeFileSync(PLIST, plist(process.execPath, resolve(process.argv[1]!), dirname(cfg.omp), extraEnv));
+	const args = [process.execPath, resolve(process.argv[1]!), dirname(cfg.omp), extraEnv] as const;
+	if (process.platform === "linux") {
+		mkdirSync(dirname(UNIT), { recursive: true });
+		writeFileSync(UNIT, systemdUnit(...args));
+		systemctl("daemon-reload");
+		systemctl("enable", UNIT_NAME);
+		systemctl("restart", UNIT_NAME); // a running service stops (runs in progress are retried) and starts again
+		console.log(`Started ${UNIT_NAME} (${UNIT}); log: journalctl --user -u ${UNIT_NAME}`);
+		return;
+	}
+	if (process.platform !== "darwin") throw new Error(`install-agent supports macOS and Linux, not ${process.platform}`);
+	mkdirSync(dirname(PLIST), { recursive: true });
+	mkdirSync(dirname(LOG_FILE), { recursive: true });
+	writeFileSync(PLIST, plist(...args));
 	const domain = `gui/${process.getuid!()}`;
 	try {
 		launchctl("bootout", `${domain}/${LABEL}`);
@@ -103,10 +152,18 @@ function installAgent(): void {
 }
 
 function uninstallAgent(): void {
-	try {
-		launchctl("bootout", `gui/${process.getuid!()}/${LABEL}`);
-	} catch {}
-	rmSync(PLIST, { force: true });
+	if (process.platform === "linux") {
+		try {
+			systemctl("disable", "--now", UNIT_NAME);
+		} catch {} // not installed
+		rmSync(UNIT, { force: true });
+		systemctl("daemon-reload");
+	} else {
+		try {
+			launchctl("bootout", `gui/${process.getuid!()}/${LABEL}`);
+		} catch {}
+		rmSync(PLIST, { force: true });
+	}
 	console.log(`Removed ${LABEL}`);
 }
 

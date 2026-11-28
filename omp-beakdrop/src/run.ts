@@ -1,9 +1,10 @@
 // Turns a wake event into one `omp -p` run: resume the routed conversation or start a new one, with an explicit policy.
 import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readdirSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import type { Logger, TriggerResult, WakeEvent } from "../../core/src/index.ts";
 import type { Config, Identity } from "./config.ts";
+import { deliver, SOCKET_DIR } from "./direct.ts";
 import { MAILBOX_TOOLS, mcpTool, routeSessionId, wakePrompt } from "./route.ts";
 
 /** Session file and its recorded cwd for an omp session id, or undefined when not found. */
@@ -49,9 +50,18 @@ function sessionCwd(file: string, id: string): string | undefined {
 	return undefined;
 }
 
+/** Compares real paths: omp records the shell's cwd, which may go through a symlink (/tmp, a linked home). */
 export function underRoots(dir: string, roots: string[]): boolean {
+	const real = (p: string) => {
+		try {
+			return realpathSync(p);
+		} catch {
+			return p;
+		}
+	};
+	const d = real(dir);
 	return roots.some(r => {
-		const rel = relative(r, dir);
+		const rel = relative(real(r), d);
 		return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 	});
 }
@@ -150,7 +160,7 @@ export function runOmp(cfg: Config, p: Plan, signal: AbortSignal, log: Logger): 
 	return promise;
 }
 
-export function makeTrigger(cfg: Config, log: Logger) {
+export function makeTrigger(cfg: Config, log: Logger, socketDir = SOCKET_DIR) {
 	return async (ev: WakeEvent, signal: AbortSignal): Promise<TriggerResult> => {
 		const id = cfg.identities.find(i => i.agent === ev.agent);
 		if (!id) {
@@ -159,6 +169,20 @@ export function makeTrigger(cfg: Config, log: Logger) {
 		}
 		const p = plan(cfg, id, ev, log);
 		if (!p) return "ok";
+		// Only when the routed session would be resumed: never for external mail, never outside roots.
+		const sid = p.resumed ? routeSessionId(ev.route) : undefined;
+		if (sid && ev.type !== "thread.done") {
+			const req = { thread_id: ev.thread_id, seq: ev.seq, event_id: ev.id, type: ev.type };
+			const r = await deliver(sid, req, 5000, socketDir);
+			if (r === "delivered") {
+				log.info("delivered into the open conversation", { id: ev.id, thread: ev.thread_id });
+				return "ok";
+			}
+			if (r === "rejected") {
+				log.warn("open conversation refused the event", { id: ev.id });
+				return "retry";
+			}
+		}
 		log.info("waking omp", { id: ev.id, thread: ev.thread_id, resumed: p.resumed, external: ev.external });
 		return runOmp(cfg, p, signal, log);
 	};

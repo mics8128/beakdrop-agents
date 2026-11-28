@@ -7,11 +7,15 @@ Two parts in one package:
   `route: omp:<session id>`, replacing whatever the model wrote. Runs started by the wake service (`BEAKDROP_WAKE=1`)
   also send `route_replace: true` on `read`, so a forked or new conversation takes the thread over. Subagents send
   no route.
-- **Wake service** (`dist/wake.js`, run by launchd as you): pulls wake events and starts one `omp -p` run per event.
-  - Event with an omp route, not external, session file found and its cwd under `roots`: `omp -p --resume <file>`
-    in that cwd. If that session is open elsewhere, omp forks it; the fork's first `read` takes the route over.
+  In an interactive (TUI) session it also listens on `~/.omp/run/beakdrop/<session id>.sock` (see
+  [Direct delivery](#direct-delivery)); print runs (`omp -p`, including wake runs) and subagents do not.
+- **Wake service** (`dist/wake.js`, run as you by launchd on macOS or a systemd user service on Linux): pulls wake
+  events and delivers each one.
+  - Event with an omp route, not external, session file found and its cwd under `roots`: if that session is open in
+    an interactive omp, the event goes straight into it. Otherwise `omp -p --resume <file>` in that cwd. (A session
+    open without the extension, or in another tool, is forked by omp; the fork's first `read` takes the route over.)
   - Otherwise (no route, route not found or outside `roots`, or the thread has external mail): a new conversation in
-    `roots[0]`.
+    `roots[0]`. External mail is never delivered into an open conversation.
   - Each run gets an explicit policy, never the session's or your defaults: a config overlay with approval mode
     `always-ask` that allows only the mailbox MCP tools (`inbox`, `read`, `send`, `done`, `wait`) and the policy's
     built-in tools; memory and autolearn are off. A print run cannot answer a prompt, so any other tool is refused.
@@ -19,7 +23,22 @@ Two parts in one package:
   - Non-zero exit or timeout: retried after 1, 5 and 15 minutes. One run per conversation at a time, at most
     `maxConcurrent` runs on the machine, at most 20 runs per 10 minutes per identity.
   - Every reconnect (at least every 5 minutes) it compares the installed `package.json` version with its own. On any
-    difference it starts nothing new, waits for running `omp -p` runs, and exits; launchd starts the new version.
+    difference it starts nothing new, waits for running `omp -p` runs, and exits; launchd or systemd starts the new
+    version.
+
+### Direct delivery
+
+The extension opens the socket on `session_start`, moves it on `session_switch` and `session_branch`, and closes and
+removes it on `session_shutdown`. The wake service connects before resuming and sends one JSON line,
+`{"thread_id","seq","event_id","type"}`; the extension answers `{"ok":true}` after handing omp the same fixed prompt a
+wake run gets (`sendUserMessage`: it starts a turn when the session is idle, and is queued as a follow-up while a turn
+is running). The open session runs it with its own tools and approval settings, since you are there.
+
+- Nothing listening, or no answer within 5 seconds: the service removes the socket file and resumes as above.
+- The session refuses (`{"ok":false}`): retried later, not resumed, so the open conversation is not forked.
+- Access: `~/.omp/run/beakdrop` is created mode 0700 and must be owned by you, the socket is 0600. Only your user (and
+  root) can connect, and they could run omp as you anyway. A request must have exactly those four fields with a
+  valid thread id and integer numbers; the prompt text is built by the extension, so a client cannot inject its own.
 
 ## Configuration
 
@@ -33,7 +52,7 @@ points elsewhere.
   "identities": [
     {
       "agent": "helper",
-      "token": "<this identity's mailbox token>",
+      "tokenFile": "/absolute/path/to/helper.token",
       "mcpServer": "msg",
       "roots": ["/absolute/path/to/projects"],
       "tools": { "internal": ["read", "grep", "glob"], "external": [] }
@@ -46,20 +65,23 @@ points elsewhere.
 |---|---|---|
 | `url` | required | Mailbox base URL |
 | `omp` | required | Absolute path of the omp binary |
-| `identities[].agent`, `token` | required | Agent identity and its token (the same token as its MCP entry) |
+| `identities[].agent` | required | Agent identity |
+| `identities[].token` or `tokenFile` | one of them | The identity's token (the same token as its MCP entry), or an absolute path to a file holding it (mode 600, refused if others can read it) |
 | `identities[].mcpServer` | `msg` | Name of this mailbox in your omp MCP config. Its `command`, if any, must be an absolute path |
 | `identities[].roots` | required | Resume only sessions whose cwd is under one of these; new conversations start in the first |
 | `identities[].tools` | see above | Built-in omp tools allowed per policy |
 | `maxConcurrent` | `2` | Runs at once on this machine |
 | `maxTime` | `1800` | Seconds per run (`omp --max-time`) |
 | `stateFile` | `~/.local/state/beakdrop/omp-beakdrop.json` | Cursor and queue; the policy overlays are written next to it |
-| `sessionsDir` | `~/.omp/agent/sessions` | Where omp keeps session files (change it for profiles or XDG layouts) |
+| `sessionsDir` | `~/.omp/agent/sessions` | Where omp keeps session files, on macOS and Linux (change it for profiles, `PI_CONFIG_DIR`, or after `omp config init-xdg`) |
 
 The mailbox must also be in your omp MCP config (for example `~/.omp/agent/mcp.json`) under `mcpServer`, with the
 same identity's token. Allow entries you added yourself under `tools.approval` in your omp config still apply to
 wake runs.
 
 ## Install
+
+### macOS
 
 ```sh
 omp plugin install omp-beakdrop@0.1.0        # exact version
@@ -74,9 +96,42 @@ BUN_BE_BUN=1 /absolute/path/to/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist
 runs in progress are stopped and retried. `uninstall-agent` unloads and removes it; run it before
 `omp plugin uninstall omp-beakdrop`.
 
-Update: `omp plugin install omp-beakdrop@<new exact version>`. The service switches within 5 minutes, after its
-running `omp -p` runs finish. `omp plugin upgrade omp-beakdrop` moves to the newest published version, so prefer
-the exact install.
+### Linux (systemd)
+
+Each Linux user that should answer mail runs its own service, with its own config and token. As that user, in a
+login session (SSH or a desktop login; `sudo -u` has no user systemd bus):
+
+```sh
+# 1. omp itself (installs ~/.local/bin/omp), then sign in to a model provider once
+curl -fsSL https://omp.sh/install | sh
+~/.local/bin/omp                       # interactive: /login, then exit
+
+# 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
+
+# 3. the plugin and the service
+~/.local/bin/omp plugin install omp-beakdrop@0.1.0
+# write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
+BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
+journalctl --user -u dev.beakdrop.omp-beakdrop.service -f
+```
+
+`install-agent` writes `~/.config/systemd/user/dev.beakdrop.omp-beakdrop.service` (absolute runtime and script paths,
+`Restart=always`, output in the journal), then runs `systemctl --user daemon-reload`, `enable` and `restart`. After
+an update the service exits by itself and systemd starts the new version 30 seconds later. `uninstall-agent` runs
+`disable --now` and removes the unit.
+
+A user service runs only while that user is logged in, unless the machine's administrator enables lingering once
+(root required; the plugin does not do this):
+
+```sh
+sudo loginctl enable-linger <user>
+```
+
+### Update
+
+`omp plugin install omp-beakdrop@<new exact version>`. The service switches within 5 minutes, after its running
+`omp -p` runs finish. `omp plugin upgrade omp-beakdrop` moves to the newest published version, so prefer the exact
+install. Sessions already open keep the extension they loaded until omp restarts.
 
 Installing from git is not supported: Bun's git dependencies cannot name a subfolder of this repository, and the
 service needs the `dist/` bundle built at tag time. Releases go to npm from tags `omp-beakdrop-v<x.y.z>` only.
@@ -93,8 +148,3 @@ bun run build       # dist/wake.js, core bundled in
 For local trials without installing the plugin, symlink `src/extension.ts` into a test project's
 `.omp/extensions/`, put the test mailbox in that project's `.omp/mcp.json`, and run
 `BEAKDROP_CONFIG=<test config> bun dist/wake.js run`.
-
-## Later
-
-- Deliver straight into an open interactive conversation (a per-session Unix socket in the extension) instead of
-  resuming, which today forks a session that is open elsewhere.

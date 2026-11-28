@@ -6,6 +6,7 @@ export const CONFIG_FILE = process.env.BEAKDROP_CONFIG || join(homedir(), ".conf
 
 export interface Identity {
 	agent: string;
+	/** Mailbox token, from `token` or read from `tokenFile`. */
 	token: string;
 	/** omp MCP server name of this identity's mailbox; tools are mcp__<server>_read etc. */
 	mcpServer: string;
@@ -39,16 +40,25 @@ function strings(v: unknown, what: string, test: (s: string) => boolean): string
 	return v as string[];
 }
 
-/** Reads and validates the service configuration. Refuses files readable by others: they hold tokens. */
+/** Refuses files readable by others: they hold tokens. */
+function readPrivate(file: string): string {
+	if ((statSync(file).mode & 0o077) !== 0) throw new Error(`${file}: must not be readable by group or others (chmod 600)`);
+	return readFileSync(file, "utf8");
+}
+
+/** Reads and validates the service configuration. */
 export function loadConfig(file = CONFIG_FILE): Config {
-	if ((statSync(file).mode & 0o077) !== 0) fail("must not be readable by group or others (chmod 600)");
-	const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, any>;
+	const raw = JSON.parse(readPrivate(file)) as Record<string, any>;
 	if (typeof raw.url !== "string" || !/^https?:\/\/[^/]+$/.test(raw.url.replace(/\/$/, ""))) fail("url must be the mailbox base URL");
 	if (typeof raw.omp !== "string" || !isAbsolute(raw.omp)) fail("omp must be the absolute path of the omp binary");
 	if (!Array.isArray(raw.identities) || raw.identities.length === 0) fail("identities must list at least one identity");
 	const identities = raw.identities.map((r: Record<string, any>, i: number): Identity => {
 		if (typeof r.agent !== "string" || !NAME.test(r.agent)) fail(`identities[${i}].agent is invalid`);
-		if (typeof r.token !== "string" || r.token === "") fail(`identities[${i}].token is missing`);
+		if ((r.token === undefined) === (r.tokenFile === undefined)) fail(`identities[${i}] needs exactly one of token and tokenFile`);
+		if (r.token !== undefined && (typeof r.token !== "string" || r.token === "")) fail(`identities[${i}].token is invalid`);
+		if (r.tokenFile !== undefined && (typeof r.tokenFile !== "string" || !isAbsolute(r.tokenFile))) fail(`identities[${i}].tokenFile must be an absolute path`);
+		const token: string = r.token ?? readPrivate(r.tokenFile).trim();
+		if (token === "") fail(`identities[${i}].tokenFile is empty`);
 		const mcpServer = r.mcpServer ?? "msg";
 		if (typeof mcpServer !== "string" || !NAME.test(mcpServer)) fail(`identities[${i}].mcpServer is invalid`);
 		const roots = strings(r.roots, `identities[${i}].roots`, isAbsolute);
@@ -56,7 +66,7 @@ export function loadConfig(file = CONFIG_FILE): Config {
 		const tools = r.tools ?? {};
 		return {
 			agent: r.agent,
-			token: r.token,
+			token,
 			mcpServer,
 			roots: roots.map(p => p.replace(/\/+$/, "") || "/"),
 			tools: {
