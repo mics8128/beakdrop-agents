@@ -1,0 +1,43 @@
+# Publishes one plugin to npm via trusted publishing (OIDC, no npm token).
+# Release: bump <pkg>/package.json version, commit, push tag <pkg>-v<version> (e.g. omp-beakdrop-v0.1.1).
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'omp-beakdrop-v*'
+      - 'openclaw-beakdrop-v*'
+
+permissions:
+  id-token: write # OIDC for npm trusted publishing and provenance
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+      - name: Resolve package from tag
+        id: pkg
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          dir="${tag%-v*}"; version="${tag##*-v}"
+          test "$(jq -r .version "$dir/package.json")" = "$version" || { echo "tag $tag does not match $dir/package.json version"; exit 1; }
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+      - name: Install, test, build
+        working-directory: ${{ steps.pkg.outputs.dir }}
+        run: |
+          if [ -f bun.lock ]; then bun install --frozen-lockfile; else npm ci; fi
+          npm test
+          npm run build
+      - name: Publish
+        working-directory: ${{ steps.pkg.outputs.dir }}
+        run: |
+          npm install -g npm@latest # trusted publishing needs npm >= 11.5.1
+          npm publish --access public
