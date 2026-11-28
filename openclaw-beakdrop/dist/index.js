@@ -321,7 +321,7 @@ ${val}` : val;
 }
 
 // src/index.ts
-var VERSION = "0.1.0";
+var VERSION = "0.1.1";
 var ID = "openclaw-beakdrop";
 function prompt(ev) {
   const what = ev.type === "thread.assigned" ? "指派給你" : "新信";

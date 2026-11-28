@@ -1,6 +1,6 @@
 {
   "name": "openclaw-beakdrop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenClaw Gateway plugin: wakes an agent when mail arrives in its Beakdrop mailbox.",
   "license": "Apache-2.0",
   "type": "module",
@@ -30,7 +30,7 @@
   "scripts": {
     "build": "bun build src/index.ts --target=node --format=esm --outfile dist/index.js",
     "check": "tsc --noEmit -p .",
-    "test": "node --test src/"
+    "test": "node --test src/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
