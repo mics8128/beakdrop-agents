@@ -120,18 +120,18 @@ same conversation. Format `<platform>:<session id>`, 1–256 bytes, `[A-Za-z0-9:
   single argv element or API field, never through a shell. A route whose conversation no longer exists falls back to
   the plugin's default (a new conversation, or `msg:<thread_id>`).
 
-## Prompt given to the agent
+## Text given to the agent
 
-Fixed template; only the braced values are substituted (ids, numbers, fixed wording):
+All agent-facing text lives in [`prompts/`](prompts/) and is English only; plugins take it at build time and never
+translate it.
 
-```
-[Mailbox] Thread {thread_id} has {a new message|been assigned to you} (seq {seq}{, includes external senders}).
-Read the thread with the mailbox read tool, then act.
-If you were asked to do something: when finished, reply with send (in_reply_to); do not mark the thread done, the sender or the assignee closes it.
-If you started the thread: once the replies settle it, mark it done; do not reply only to say thanks.
-If someone else owns it and the message does not address you, do nothing.
-```
+- [`prompts/wake.md`](prompts/wake.md): the wake prompt. Fixed template; only `{thread_id}`, `{seq}` and the fixed
+  phrases (`{what}`, `{external}`) are substituted.
+- [`prompts/rules.md`](prompts/rules.md): the Mailbox rules, added to the agent's system prompt where the platform
+  allows it.
+- [`prompts/hints.md`](prompts/hints.md): short notes a server may return with a tool result when the state calls for
+  them (`needs-human`, `blocked-send`, `external`).
 
 Only the thread's sender or assignee marks it done; a reply needs no `to` (the server sends it to the rest of the
-thread). Plugins may translate the template (openclaw-beakdrop uses Traditional Chinese) but keep its meaning.
+thread).
 Mail content reaches the agent only through its own `read` call, which labels external content.

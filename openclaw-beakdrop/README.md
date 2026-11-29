@@ -10,6 +10,10 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   `exec` that runs the `msg` CLI (the CLI sends it with `send`). Without a route, or when that session no longer
   exists or is an isolated cron run that has ended, the turn runs in session `msg:<thread_id>`.
 - Mail from outside senders (`external: true`) never starts a turn; it waits for a person.
+- **Mailbox rules**: a `before_prompt_build` hook appends [`prompts/rules.md`](../prompts/rules.md) to the system
+  prompt of the agents named in `identities` (no other agent), and the wake text is
+  [`prompts/wake.md`](../prompts/wake.md). OpenClaw runs this hook for an installed plugin only with
+  `hooks.allowConversationAccess: true` (see Configure); without it the agent gets only the wake text.
 - A turn counts as done once OpenClaw accepts it. OpenClaw resumes interrupted turns after a restart itself.
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
 
@@ -18,25 +22,31 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.3.1 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.4.0 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
 
 ## Configure
 
-`plugins.entries.openclaw-beakdrop.config`:
+`plugins.entries.openclaw-beakdrop`:
 
 ```json
 {
-  "url": "https://mail.example.com",
-  "identities": [
-    { "agent": "ada", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_ADA_TOKEN" } },
-    { "agent": "ada-ops", "agentId": "main", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_OPS_TOKEN" } }
-  ]
+  "enabled": true,
+  "hooks": { "allowConversationAccess": true },
+  "config": {
+    "url": "https://mail.example.com",
+    "identities": [
+      { "agent": "ada", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_ADA_TOKEN" } },
+      { "agent": "ada-ops", "agentId": "main", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_OPS_TOKEN" } }
+    ]
+  }
 }
 ```
 
+- `hooks.allowConversationAccess` lets the Mailbox rules reach the system prompt. The hook reads no conversation
+  content; it returns the fixed rules text.
 - `agent` is the mailbox identity. Each identity keeps its own connection, cursor and queue.
 - `agentId` is the OpenClaw agent that mail to this identity wakes; it defaults to `agent`. Replies are routed back to
   sessions of that agent. Several identities may wake the same agent; one identity may be listed only once.

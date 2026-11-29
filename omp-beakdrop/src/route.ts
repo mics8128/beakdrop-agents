@@ -1,4 +1,5 @@
 // Shared by the omp extension and the wake service: route format and the prompt template.
+import { WAKE } from "./prompts.gen.ts";
 
 const ROUTE = /^omp:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
@@ -17,15 +18,12 @@ export function mcpTool(server: string, tool: string): string {
 
 const THREAD_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** Fixed prompt (PROTOCOL.md); only ids, numbers and fixed wording are substituted. Undefined for odd ids. */
+/** Fixed prompt (prompts/wake.md); only ids and numbers are substituted. Undefined for odd ids. */
 export function wakePrompt(ev: { type: string; thread_id: string; seq: number; external: boolean }): string | undefined {
 	if (!THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) return undefined;
-	const what = ev.type === "thread.assigned" ? "been assigned to you" : "a new message";
-	return (
-		`[Mailbox] Thread ${ev.thread_id} has ${what} (seq ${ev.seq}${ev.external ? ", includes external senders" : ""}).\n` +
-		"Read the thread with the mailbox read tool, then act.\n" +
-		"If you were asked to do something: when finished, reply with send (in_reply_to); do not mark the thread done, the sender or the assignee closes it.\n" +
-		"If you started the thread: once the replies settle it, mark it done; do not reply only to say thanks.\n" +
-		"If someone else owns it and the message does not address you, do nothing."
-	);
+	return WAKE.template
+		.replace("{thread_id}", ev.thread_id)
+		.replace("{what}", ev.type === "thread.assigned" ? WAKE.assigned : WAKE.new)
+		.replace("{seq}", String(ev.seq))
+		.replace("{external}", ev.external ? WAKE.external : "");
 }

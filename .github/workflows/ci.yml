@@ -1,0 +1,47 @@
+# Prompts stay in sync with prompts/ (see README, Prompts); both plugins type-check and pass their tests.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  prompts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: node scripts/prompts.ts check
+
+  openclaw-beakdrop:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: openclaw-beakdrop
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci && (cd ../core && npm ci)
+      - run: npm run check && npm test
+      - name: dist/index.js is built from this commit
+        run: npm run build && git diff --exit-code dist/index.js
+
+  omp-beakdrop:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: omp-beakdrop
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile && (cd ../core && npm ci)
+      - run: bun run check && bun test
