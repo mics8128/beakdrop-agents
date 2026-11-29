@@ -321,7 +321,7 @@ ${val}` : val;
 }
 
 // src/index.ts
-var VERSION = "0.3.0";
+var VERSION = "0.3.1";
 var ID = "openclaw-beakdrop";
 function prompt(ev) {
   const what = ev.type === "thread.assigned" ? "指派給你" : "新信";
@@ -347,7 +347,7 @@ function routeSessionKey(route, agentId) {
   const key = route.slice(PREFIX.length);
   return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
 }
-var MISSING = /origin is missing/i;
+var GONE = /origin is missing|cron run has ended/i;
 function makeTrigger(api, log, agentIdOf = (a) => a) {
   return async (ev) => {
     if (ev.external) {
@@ -368,7 +368,7 @@ function makeTrigger(api, log, agentIdOf = (a) => a) {
         });
         const accepted = await r.accepted;
         if (!accepted?.ok) {
-          if (routed && MISSING.test(String(accepted?.error)))
+          if (routed && GONE.test(String(accepted?.error)))
             return "missing";
           log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
           return "retry";
@@ -376,7 +376,7 @@ function makeTrigger(api, log, agentIdOf = (a) => a) {
         r.settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }), () => {});
         return "ok";
       } catch (e) {
-        if (routed && MISSING.test(String(e)))
+        if (routed && GONE.test(String(e)))
           return "missing";
         log.warn("enqueue failed", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(e) });
         return "retry";

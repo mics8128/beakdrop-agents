@@ -54,6 +54,25 @@ test("a route of this agent wakes that session; a missing one falls back to msg:
 			{ agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true },
 		],
 	);
+	// an isolated cron run that has ended refuses new turns (thrown by OpenClaw 2026.11.11): same fallback
+	const cronKey = "agent:ada:cron:j1:run:r1";
+	const ended = { calls: [] as Opts[] };
+	const endedApi: EnqueueApi = {
+		runtime: {
+			system: {
+				enqueueSessionEvent(_text, opts) {
+					ended.calls.push(opts as Opts);
+					if ((opts as Opts).sessionKey === cronKey) throw new Error("cron run has ended; inspect the result in its run record");
+					return { accepted: Promise.resolve({ ok: true }), settled: new Promise(() => {}) };
+				},
+			},
+		},
+	};
+	assert.equal(await makeTrigger(endedApi, quiet)(ev({ route: `openclaw:${cronKey}` })), "ok");
+	assert.deepEqual(ended.calls, [
+		{ agentId: "ada", sessionKey: cronKey },
+		{ agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true },
+	]);
 	// a busy routed session is retried, not moved to another conversation
 	const busy = fakeApi(async () => ({ ok: false, error: "queue full" }));
 	assert.equal(await makeTrigger(busy.api, quiet)(ev({ route: "openclaw:agent:ada:main" })), "retry");
