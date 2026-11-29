@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, startWake } from "../../core/src/index.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -86,8 +86,9 @@ export function routeSessionKey(route: string | undefined, agentId: string): str
 	return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
 }
 
-// enqueueSessionEvent's refusal for a session that does not exist (no createIfMissing).
-const MISSING = /origin is missing/i;
+// enqueueSessionEvent's refusals for a routed session that can never take a turn again: it does not exist (no
+// createIfMissing), or it is an isolated cron run that has ended.
+const GONE = /origin is missing|cron run has ended/i;
 
 export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a) {
 	return async (ev: WakeEvent): Promise<TriggerResult> => {
@@ -110,7 +111,7 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 				});
 				const accepted = await r.accepted;
 				if (!accepted?.ok) {
-					if (routed && MISSING.test(String(accepted?.error))) return "missing";
+					if (routed && GONE.test(String(accepted?.error))) return "missing";
 					log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
 					return "retry";
 				}
@@ -122,7 +123,7 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 				);
 				return "ok";
 			} catch (e) {
-				if (routed && MISSING.test(String(e))) return "missing";
+				if (routed && GONE.test(String(e))) return "missing";
 				log.warn("enqueue failed", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(e) });
 				return "retry";
 			}

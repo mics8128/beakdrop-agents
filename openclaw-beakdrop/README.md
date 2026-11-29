@@ -8,7 +8,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   session that asked. The plugin records it as the route `openclaw:<session key>` through a `before_tool_call` hook:
   as the `route` argument of the `msg` MCP `send`/`read` tools, and as `BEAKDROP_ROUTE` in the environment of an
   `exec` that runs the `msg` CLI (the CLI sends it with `send`). Without a route, or when that session no longer
-  exists, the turn runs in session `msg:<thread_id>`.
+  exists or is an isolated cron run that has ended, the turn runs in session `msg:<thread_id>`.
 - Mail from outside senders (`external: true`) never starts a turn; it waits for a person.
 - A turn counts as done once OpenClaw accepts it. OpenClaw resumes interrupted turns after a restart itself.
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
@@ -18,7 +18,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.3.0 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.3.1 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
