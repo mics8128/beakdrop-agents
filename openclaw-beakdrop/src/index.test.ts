@@ -180,7 +180,7 @@ test("the Mailbox rules go only into the system prompt of served agents", () => 
 
 test("a channel chat session gets no route (OpenClaw refuses session events there)", () => {
 	const agents = new Set(["ada"]);
-	for (const key of ["agent:ada:telegram:default:direct:313997270", "agent:ada:telegram:group:-100:topic:7", "agent:ada:slack:channel:C1"]) {
+	for (const key of ["agent:ada:telegram:default:direct:12345", "agent:ada:telegram:group:-100:topic:7", "agent:ada:slack:channel:C1"]) {
 		assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "evil" } }, { agentId: "ada", sessionKey: key }, agents), {
 			params: { body: "x" },
 		});
