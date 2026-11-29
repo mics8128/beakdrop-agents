@@ -36,7 +36,8 @@ async function run(): Promise<void> {
 	const packageJson = join(dirname(resolve(process.argv[1]!)), "..", "package.json");
 	const handle = startWake({
 		url: cfg.url,
-		identities: cfg.identities.map(i => ({ agent: i.agent, token: i.token })),
+		identities: cfg.identities.map(i => ({ agent: i.agent, token: i.token, pollMinutes: i.pollMinutes })),
+		pollMinutes: cfg.pollMinutes,
 		client: `omp-beakdrop/${pkg.version}`,
 		stateFile: cfg.stateFile,
 		maxConcurrent: cfg.maxConcurrent,

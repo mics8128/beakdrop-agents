@@ -28,7 +28,9 @@ export interface CoreConfig {
 	/** Mailbox base URL, e.g. "https://mail.example.com" (no trailing slash). */
 	url: string;
 	/** One entry per agent identity on this machine; each gets its own connection. */
-	identities: Array<{ agent: string; token: string }>;
+	identities: Array<{ agent: string; token: string; pollMinutes?: number }>;
+	/** Minutes between unread-mail checks (GET /api/threads), per identity unless the identity sets its own. Default 30; 0 = off. */
+	pollMinutes?: number;
 }
 
 /** "ok": done, drop it from the queue. "retry": try again after 1, 5, 15 minutes, then give up and log. */
@@ -65,6 +67,10 @@ export interface WakeOptions extends CoreConfig {
 	 * `WakeHandle.done`. omp-beakdrop uses it to exit when its installed package version differs from the running one.
 	 */
 	shouldDrain?(): boolean;
+	/** True while a turn for this thread was handed off but has not finished; scheduled checks skip such threads. */
+	inFlight?(agent: string, thread: string): boolean;
+	/** Delay before the first scheduled check. Default 60 s. */
+	firstPollMs?: number;
 }
 
 export interface WakeHandle {
@@ -97,6 +103,8 @@ export interface QueueItem {
 
 /** Retry delays after a "retry" result; after the last one the item is dropped and logged. */
 export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
+
+export const DEFAULT_POLL_MINUTES = 30;
 
 const NET_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const CONFLICT_BACKOFF_MS = [2_000, 5_000, 15_000, 60_000];
@@ -194,9 +202,9 @@ export function startWake(options: WakeOptions): WakeHandle {
 	const running = new Set<Promise<void>>();
 	let idle: (() => void) | undefined;
 
-	function enqueue(agent: string, ev: WakeEvent) {
+	function enqueue(agent: string, ev: WakeEvent, fromStream = true) {
 		const ids = state.identities[agent];
-		ids.cursor = ev.id;
+		if (fromStream) ids.cursor = ev.id;
 		if (ev.type === "thread.done") {
 			ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
 		} else if (ev.type === "message.created" || ev.type === "thread.assigned") {
@@ -207,6 +215,42 @@ export function startWake(options: WakeOptions): WakeHandle {
 		}
 		save();
 		pump();
+	}
+
+	/** Scheduled check: unread, non-external inbox threads become synthesized message.created events (id 0, no cursor). */
+	async function poll(agent: string, token: string) {
+		try {
+			const res = await fetch(`${base}/api/threads?folder=inbox&unread=1&limit=50`, {
+				headers: { Authorization: `Bearer ${token}`, "X-Wake-Client": o.client },
+				signal: connAbort.signal,
+			});
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const body = (await res.json()) as { threads?: Array<{ id: string; last_seq: number; unread: number; external: boolean; route?: string }> };
+			pollFailing.delete(agent);
+			for (const t of body.threads ?? []) {
+				if (!(t.unread > 0) || t.external || typeof t.id !== "string") continue;
+				if (state.identities[agent].queue.some((it) => it.event.thread_id === t.id) || o.inFlight?.(agent, t.id)) continue;
+				enqueue(agent, { id: 0, type: "message.created", agent, thread_id: t.id, seq: t.last_seq, external: false, ...(t.route ? { route: t.route } : {}) }, false);
+			}
+		} catch (e) {
+			if (connAbort.signal.aborted || pollFailing.has(agent)) return;
+			pollFailing.add(agent); // once per failure streak; the machine may simply be offline
+			log.warn("unread check failed", { agent, error: String(e) });
+		}
+	}
+
+	const pollFailing = new Set<string>();
+	const noWake = new Set<string>(); // identities the server refused the stream for (403: not an agent)
+
+	async function pollLoop(agent: string, token: string, minutes: number) {
+		await Promise.resolve();
+		let wait = o.firstPollMs ?? 60_000;
+		while (!connAbort.signal.aborted) {
+			await sleep(jitter(wait), connAbort.signal);
+			if (connAbort.signal.aborted || draining) return;
+			if (!noWake.has(agent)) await poll(agent, token);
+			wait = minutes * 60_000;
+		}
 	}
 
 	function pump() {
@@ -360,7 +404,13 @@ export function startWake(options: WakeOptions): WakeHandle {
 			const status = await connect(agent, token);
 			if (connAbort.signal.aborted) return;
 			let delay: number;
-			if (status === 401 || status === 403 || status === 400) {
+			if (status === 403) {
+				// A person's key: the server has no wake events for it. Retrying cannot help.
+				log.error("wake not available for this identity (not an agent); not retrying, no unread checks", { agent });
+				noWake.add(agent);
+				return;
+			}
+			if (status === 401 || status === 400) {
 				delay = AUTH_BACKOFF_MS;
 			} else if (status === 409) {
 				delay = CONFLICT_BACKOFF_MS[Math.min(conflicts++, CONFLICT_BACKOFF_MS.length - 1)];
@@ -403,7 +453,13 @@ export function startWake(options: WakeOptions): WakeHandle {
 	}
 
 	const timer = setInterval(pump, 1_000);
-	const loops = o.identities.map(({ agent, token }) => loop(agent, token));
+	const loops = [
+		...o.identities.map(({ agent, token }) => loop(agent, token)),
+		...o.identities.flatMap(({ agent, token, pollMinutes }) => {
+			const m = pollMinutes ?? o.pollMinutes ?? DEFAULT_POLL_MINUTES;
+			return m > 0 ? [pollLoop(agent, token, m)] : [];
+		}),
+	];
 	pump();
 
 	return { stop: () => end(true).then(() => done), done };

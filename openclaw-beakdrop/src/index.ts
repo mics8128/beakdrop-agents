@@ -3,13 +3,14 @@
 // session "msg:<thread_id>". Each mailbox identity wakes its own OpenClaw agent (agentId, default: the identity name).
 // A before_tool_call hook attaches the calling session as the route to mailbox send/read (MCP params, or
 // BEAKDROP_ROUTE for the msg CLI run through exec); a before_prompt_build hook appends the Mailbox rules
-// (prompts/rules.md) to those agents' system prompt. External mail never triggers a turn (v1).
+// (prompts/rules.md) to those agents' system prompt. External mail never triggers a turn (v1). Besides live events,
+// core checks each mailbox for unread mail every pollMinutes and wakes the agent for what it finds.
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, startWake } from "../../core/src/index.ts";
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -57,8 +58,13 @@ interface PluginApi extends EnqueueApi {
 interface Config {
 	url: string;
 	/** agent: the mailbox identity; agentId: the OpenClaw agent it wakes (default: agent). */
-	identities: Array<{ agent: string; token: string; agentId?: string }>;
+	identities: Array<{ agent: string; token: string; agentId?: string; pollMinutes?: number }>;
+	/** Minutes between unread-mail checks; an identity's own value wins. Default 30, 0 = off. */
+	pollMinutes?: number;
 }
+
+/** Key of a thread with a turn handed to OpenClaw that has not settled yet; scheduled checks skip these. */
+export const inFlightKey = (agent: string, thread: string) => `${agent}\0${thread}`;
 
 /** Fixed wording (prompts/wake.md); only ids and numbers are filled in. OpenClaw is never woken for external mail. */
 export function prompt(ev: WakeEvent): string {
@@ -96,7 +102,7 @@ export function routeSessionKey(route: string | undefined, agentId: string): str
 // createIfMissing), or it is an isolated cron run that has ended.
 const GONE = /origin is missing|cron run has ended/i;
 
-export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a) {
+export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a, inFlight = new Set<string>()) {
 	return async (ev: WakeEvent): Promise<TriggerResult> => {
 		if (ev.external) {
 			log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
@@ -121,12 +127,17 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 					log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
 					return "retry";
 				}
+				const key = inFlightKey(ev.agent, ev.thread_id);
+				inFlight.add(key);
 				// Done once accepted: the Gateway resumes an interrupted turn itself after a restart, so waiting for
 				// settled and retrying would run the event twice.
-				r.settled.then(
-					(s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }),
-					() => {},
-				);
+				// A failed turn leaves the mail unread, so the next scheduled check wakes the agent again.
+				r.settled
+					.then(
+						(s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }),
+						() => {},
+					)
+					.finally(() => inFlight.delete(key));
 				return "ok";
 			} catch (e) {
 				if (routed && GONE.test(String(e))) return "missing";
@@ -163,7 +174,10 @@ function routed(args: Record<string, unknown>, route: string | undefined): Recor
  */
 export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { params: Record<string, unknown> } | undefined {
 	if (!ctx.agentId || !agents.has(ctx.agentId)) return undefined;
-	const route = ctx.sessionKey ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
+	// shortcut: channel chats are recognised by a direct/group/channel key segment; OpenClaw refuses plugin session
+	// events there ("Session event origin is missing"), so such mail wakes msg:<thread>. Revisit if OpenClaw allows it.
+	const chat = ctx.sessionKey?.split(":").some((s) => s === "direct" || s === "group" || s === "channel");
+	const route = ctx.sessionKey && !chat ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
 	const p = event.params;
 	if (MAILBOX_TOOL.test(event.toolName)) return { params: routed(p, route) };
 	if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {
@@ -175,6 +189,8 @@ export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySe
 	}
 	return undefined;
 }
+
+const validPoll = (v: unknown) => v === undefined || (typeof v === "number" && Number.isFinite(v) && v >= 0);
 
 export function parseConfig(raw: unknown): Config | string {
 	const c = raw as Partial<Config> | undefined;
@@ -189,7 +205,9 @@ export function parseConfig(raw: unknown): Config | string {
 		// Two loops on one mailbox would share its cursor and queue.
 		if (seen.has(i.agent)) return `identity ${i.agent} is listed twice`;
 		seen.add(i.agent);
+		if (!validPoll(i.pollMinutes)) return `pollMinutes of ${i.agent} must be a number >= 0`;
 	}
+	if (!validPoll(c.pollMinutes)) return "pollMinutes must be a number >= 0";
 	return c as Config;
 }
 
@@ -210,6 +228,7 @@ export default {
 			api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
 			api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
 		}
+		const inFlight = new Set<string>();
 		let handle: WakeHandle | undefined;
 		api.registerService({
 			id: ID,
@@ -224,13 +243,15 @@ export default {
 				handle = startWake({
 					url: cfg.url,
 					identities: cfg.identities,
+					pollMinutes: cfg.pollMinutes,
+					inFlight: (agent, thread) => inFlight.has(inFlightKey(agent, thread)),
 					client: `${ID}/${VERSION}`,
 					// Outside the install dir, which every update replaces.
 					stateFile: join(ctx.stateDir, "beakdrop", `${ID}.json`),
 					// Runs end at "accepted"; OpenClaw itself queues turns per session.
 					maxConcurrent: Number.POSITIVE_INFINITY,
 					log,
-					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent),
+					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight),
 				});
 			},
 			async stop() {

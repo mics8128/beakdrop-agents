@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import { type EnqueueApi, VERSION, makeTrigger, parseConfig, routeSessionKey, rulesFor, withRoute } from "./index.ts";
+import { type EnqueueApi, VERSION, inFlightKey, makeTrigger, parseConfig, routeSessionKey, rulesFor, withRoute } from "./index.ts";
 import { RULES } from "./prompts.gen.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
@@ -176,4 +176,41 @@ test("the Mailbox rules go only into the system prompt of served agents", () => 
 	assert.deepEqual(rulesFor({ agentId: "ada" }, agents), { appendSystemContext: RULES });
 	assert.equal(rulesFor({ agentId: "athena" }, agents), undefined);
 	assert.equal(rulesFor({}, agents), undefined);
+});
+
+test("a channel chat session gets no route (OpenClaw refuses session events there)", () => {
+	const agents = new Set(["ada"]);
+	for (const key of ["agent:ada:telegram:default:direct:12345", "agent:ada:telegram:group:-100:topic:7", "agent:ada:slack:channel:C1"]) {
+		assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "evil" } }, { agentId: "ada", sessionKey: key }, agents), {
+			params: { body: "x" },
+		});
+		assert.deepEqual(
+			withRoute({ toolName: "exec", params: { command: "msg send" } }, { agentId: "ada", sessionKey: key }, agents),
+			{ params: { command: "msg send", env: {} } },
+		);
+	}
+});
+
+test("a thread is in flight from accept until its turn settles", async () => {
+	const settle = Promise.withResolvers<{ status: string }>();
+	const api: EnqueueApi = {
+		runtime: { system: { enqueueSessionEvent: () => ({ accepted: Promise.resolve({ ok: true }), settled: settle.promise }) } },
+	};
+	const inFlight = new Set<string>();
+	assert.equal(await makeTrigger(api, quiet, (a) => a, inFlight)(ev()), "ok");
+	assert.ok(inFlight.has(inFlightKey("ada", "T01abc")));
+	settle.resolve({ status: "failed" });
+	await settle.promise;
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(inFlight.size, 0);
+});
+
+test("config: pollMinutes is a number >= 0, top level or per identity", () => {
+	const base = { url: "https://m.example.com", identities: [{ agent: "ada", token: "t" }] };
+	assert.equal(typeof parseConfig({ ...base, pollMinutes: 0 }), "object");
+	assert.equal(typeof parseConfig({ ...base, pollMinutes: 15, identities: [{ agent: "ada", token: "t", pollMinutes: 5 }] }), "object");
+	for (const bad of [-1, "30", Number.NaN]) {
+		assert.equal(typeof parseConfig({ ...base, pollMinutes: bad }), "string");
+		assert.equal(typeof parseConfig({ ...base, identities: [{ agent: "ada", token: "t", pollMinutes: bad }] }), "string");
+	}
 });

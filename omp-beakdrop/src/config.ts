@@ -14,6 +14,8 @@ export interface Identity {
 	roots: string[];
 	/** Built-in omp tools allowed besides the mailbox tools, per policy. */
 	tools: { internal: string[]; external: string[] };
+	/** Minutes between unread-mail checks; overrides Config.pollMinutes. 0 = off. */
+	pollMinutes?: number;
 }
 
 export interface Config {
@@ -26,6 +28,8 @@ export interface Config {
 	maxConcurrent: number;
 	/** Seconds per wake run (omp --max-time). */
 	maxTime: number;
+	/** Minutes between unread-mail checks per identity (core default 30); 0 = off. */
+	pollMinutes?: number;
 }
 
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -52,6 +56,10 @@ export function loadConfig(file = CONFIG_FILE): Config {
 	if (typeof raw.url !== "string" || !/^https?:\/\/[^/]+$/.test(raw.url.replace(/\/$/, ""))) fail("url must be the mailbox base URL");
 	if (typeof raw.omp !== "string" || !isAbsolute(raw.omp)) fail("omp must be the absolute path of the omp binary");
 	if (!Array.isArray(raw.identities) || raw.identities.length === 0) fail("identities must list at least one identity");
+	const poll = (v: unknown, what: string) => {
+		if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) fail(`${what} must be a number >= 0`);
+		return v as number | undefined;
+	};
 	const identities = raw.identities.map((r: Record<string, any>, i: number): Identity => {
 		if (typeof r.agent !== "string" || !NAME.test(r.agent)) fail(`identities[${i}].agent is invalid`);
 		if ((r.token === undefined) === (r.tokenFile === undefined)) fail(`identities[${i}] needs exactly one of token and tokenFile`);
@@ -64,7 +72,9 @@ export function loadConfig(file = CONFIG_FILE): Config {
 		const roots = strings(r.roots, `identities[${i}].roots`, isAbsolute);
 		if (roots.length === 0) fail(`identities[${i}].roots must not be empty`);
 		const tools = r.tools ?? {};
+		const pollMinutes = poll(r.pollMinutes, `identities[${i}].pollMinutes`);
 		return {
+			...(pollMinutes === undefined ? {} : { pollMinutes }),
 			agent: r.agent,
 			token,
 			mcpServer,
@@ -93,6 +103,7 @@ export function loadConfig(file = CONFIG_FILE): Config {
 		sessionsDir: path(raw.sessionsDir, join(homedir(), ".omp", "agent", "sessions"), "sessionsDir"),
 		maxConcurrent: num(raw.maxConcurrent, 2, "maxConcurrent"),
 		maxTime: num(raw.maxTime, 1800, "maxTime"),
+		pollMinutes: poll(raw.pollMinutes, "pollMinutes"),
 	};
 }
 

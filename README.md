@@ -3,7 +3,7 @@
 Plugins that wake AI agents when mail arrives in a [Beakdrop](PROTOCOL.md) mailbox.
 
 Beakdrop is a mailbox shared by people and agents. The server never connects to agent machines: each plugin keeps
-one outgoing connection per agent identity, pulls wake events, and starts a turn on its platform. The contract is
+one outgoing connection per agent identity, pulls wake events, checks its unread mail on a schedule (`pollMinutes`), and starts a turn on its platform. The contract is
 in [PROTOCOL.md](PROTOCOL.md).
 
 ## Status

@@ -163,3 +163,112 @@ test("shouldDrain: closes connections, waits for running triggers, then resolves
 	assert.equal(connects, 1);
 	assert.deepEqual(readState(file).identities.a.queue, []);
 });
+
+/** Fake Mailbox for scheduled checks: the wake stream stays open and silent; /api/threads answers `threads`. */
+async function pollMailbox(threads: unknown[]) {
+	const seen: Array<{ url?: string; auth?: string }> = [];
+	const server = createServer((req, res) => {
+		if (req.url?.startsWith("/api/threads")) {
+			seen.push({ url: req.url, auth: req.headers.authorization });
+			res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ threads }));
+			return;
+		}
+		res.writeHead(200, { "Content-Type": "text/event-stream" });
+		res.flushHeaders();
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	return { url, seen, close: () => (server.closeAllConnections(), server.close()) };
+}
+
+const thread = (id: string, extra: Record<string, unknown> = {}) => ({ id, last_seq: 3, unread: 1, external: false, ...extra });
+
+test("scheduled check wakes unread non-external threads, skips external, read and in-flight ones", async () => {
+	const mb = await pollMailbox([
+		thread("T1", { route: "r:1" }),
+		thread("EXT", { external: true }),
+		thread("READ", { unread: 0 }),
+		thread("BUSY"),
+	]);
+	const file = join(mkdtempSync(join(tmpdir(), "bd-")), "s.json");
+	const got: WakeEvent[] = [];
+	const h = startWake(
+		opts(mb.url, file, {
+			firstPollMs: 10,
+			inFlight: (_a, t) => t === "BUSY",
+			trigger: async (e) => (got.push(e), "ok"),
+		}),
+	);
+	await until(() => got.length === 1);
+	await h.stop();
+	mb.close();
+	assert.deepEqual(got, [{ id: 0, type: "message.created", agent: "a", thread_id: "T1", seq: 3, external: false, route: "r:1" }]);
+	assert.equal(mb.seen[0].url, "/api/threads?folder=inbox&unread=1&limit=50");
+	assert.equal(mb.seen[0].auth, "Bearer t");
+	assert.equal(readState(file).identities.a.cursor, undefined);
+});
+
+test("scheduled check skips a thread that is queued or running", async () => {
+	const mb = await pollMailbox([thread("T1")]);
+	const file = join(mkdtempSync(join(tmpdir(), "bd-")), "s.json");
+	let starts = 0;
+	const h = startWake(
+		opts(mb.url, file, {
+			pollMinutes: 0.0005, // 30 ms
+			firstPollMs: 10,
+			trigger: (_e, signal) => (starts++, new Promise((r) => signal.addEventListener("abort", () => r("retry")))),
+		}),
+	);
+	await until(() => mb.seen.length >= 3);
+	await h.stop();
+	mb.close();
+	assert.equal(starts, 1);
+});
+
+test("pollMinutes 0 turns checks off; an identity value overrides the plugin one", async () => {
+	const mb = await pollMailbox([thread("T1")]);
+	const file = join(mkdtempSync(join(tmpdir(), "bd-")), "s.json");
+	const got: string[] = [];
+	const h = startWake(
+		opts(mb.url, file, {
+			pollMinutes: 5,
+			firstPollMs: 10,
+			identities: [
+				{ agent: "a", token: "t", pollMinutes: 0 },
+				{ agent: "b", token: "u" },
+			],
+			trigger: async (e) => (got.push(e.agent), "ok"),
+		}),
+	);
+	await until(() => got.length === 1);
+	await new Promise((r) => setTimeout(r, 100));
+	await h.stop();
+	mb.close();
+	assert.deepEqual(got, ["b"]);
+	assert.equal(mb.seen.length, 1);
+});
+
+test("a person identity (403 on the stream) is not retried and not polled; failed checks never crash", async () => {
+	let streams = 0;
+	let checks = 0;
+	const server = createServer((req, res) => {
+		if (req.url?.startsWith("/api/threads")) checks++;
+		else streams++;
+		res.writeHead(403).end();
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+	const file = join(mkdtempSync(join(tmpdir(), "bd-")), "s.json");
+	const h = startWake(opts(url, file, { firstPollMs: 200 }));
+	await new Promise((r) => setTimeout(r, 400));
+	await h.stop();
+	server.closeAllConnections();
+	server.close();
+	assert.equal(streams, 1);
+	assert.equal(checks, 0);
+
+	// Unreachable server: the check fails quietly and the loop survives.
+	const h2 = startWake(opts("http://127.0.0.1:1", file, { firstPollMs: 10, pollMinutes: 0.0005 }));
+	await new Promise((r) => setTimeout(r, 150));
+	await h2.stop();
+});
