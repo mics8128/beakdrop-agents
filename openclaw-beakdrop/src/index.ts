@@ -2,12 +2,14 @@
 // enqueueSessionEvent: in the session the thread's route names (the conversation that sent or read it), else in
 // session "msg:<thread_id>". Each mailbox identity wakes its own OpenClaw agent (agentId, default: the identity name).
 // A before_tool_call hook attaches the calling session as the route to mailbox send/read (MCP params, or
-// BEAKDROP_ROUTE for the msg CLI run through exec). External mail never triggers a turn (v1).
+// BEAKDROP_ROUTE for the msg CLI run through exec); a before_prompt_build hook appends the Mailbox rules
+// (prompts/rules.md) to those agents' system prompt. External mail never triggers a turn (v1).
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, startWake } from "../../core/src/index.ts";
+import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.3.1";
+export const VERSION = "0.4.0";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -43,6 +45,7 @@ interface PluginApi extends EnqueueApi {
 	pluginConfig?: unknown;
 	logger: PluginLogger;
 	on(hook: "before_tool_call", handler: (event: ToolCallEvent, ctx: ToolCtx) => { params: Record<string, unknown> } | undefined): void;
+	on(hook: "before_prompt_build", handler: (event: unknown, ctx: ToolCtx) => { appendSystemContext: string } | undefined): void;
 	registerService(service: {
 		id: string;
 		apiVersion: 2;
@@ -57,16 +60,19 @@ interface Config {
 	identities: Array<{ agent: string; token: string; agentId?: string }>;
 }
 
-/** Fixed wording (spec §6.5); only ids, numbers and fixed phrases are filled in. */
+/** Fixed wording (prompts/wake.md); only ids and numbers are filled in. OpenClaw is never woken for external mail. */
 export function prompt(ev: WakeEvent): string {
-	const what = ev.type === "thread.assigned" ? "指派給你" : "新信";
-	return [
-		`[Mailbox] 信串 ${ev.thread_id} 有${what}（seq ${ev.seq}）。`,
-		"請用 msg 的 read 讀這個信串再處理。",
-		"別人交辦給你的事：做完用 send 回信（in_reply_to 填要回的那封），不要 done；done 只由發起人或負責人在整件事結束時做。",
-		"你發起的信串：看完回覆，事情結束就 done，不必為了致謝再回信。",
-		"負責人是別人、信裡也沒點名你時，不要動作。",
-	].join("\n");
+	const what = ev.type === "thread.assigned" ? WAKE.assigned : WAKE.new;
+	return WAKE.template
+		.replace("{thread_id}", ev.thread_id)
+		.replace("{what}", what)
+		.replace("{seq}", String(ev.seq))
+		.replace("{external}", "");
+}
+
+/** before_prompt_build: the Mailbox rules go into the system prompt of the agents this plugin serves, nowhere else. */
+export function rulesFor(ctx: ToolCtx, agents: ReadonlySet<string>): { appendSystemContext: string } | undefined {
+	return ctx.agentId && agents.has(ctx.agentId) ? { appendSystemContext: RULES } : undefined;
 }
 
 const THREAD_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -202,6 +208,7 @@ export default {
 		if (typeof parsed !== "string") {
 			const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
 			api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
+			api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
 		}
 		let handle: WakeHandle | undefined;
 		api.registerService({

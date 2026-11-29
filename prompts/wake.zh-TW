@@ -1,0 +1,16 @@
+用途：僅供人類複查，非 agent 使用
+同步自：wake.md 的 Last updated 日期 2026-11-29
+翻譯日期：2026-11-29
+
+## template
+[Mailbox] 信串 {thread_id} 有{what}（seq {seq}{external}）。
+先讀完整個信串再動作，並遵守信箱規則：在這個信串回信；只有發起人或負責人能標 done。
+
+## new
+新信
+
+## assigned
+指派給你
+
+## external
+，含外部寄件人

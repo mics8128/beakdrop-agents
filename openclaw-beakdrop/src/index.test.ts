@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import { type EnqueueApi, VERSION, makeTrigger, parseConfig, routeSessionKey, withRoute } from "./index.ts";
+import { type EnqueueApi, VERSION, makeTrigger, parseConfig, routeSessionKey, rulesFor, withRoute } from "./index.ts";
+import { RULES } from "./prompts.gen.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
 const ev = (over: Partial<WakeEvent> = {}): WakeEvent => ({
@@ -35,7 +36,10 @@ test("enqueues into msg:<thread_id> for the event's agent and returns ok once ac
 	const { api, calls } = fakeApi(async () => ({ ok: true }));
 	assert.equal(await makeTrigger(api, quiet)(ev({ type: "thread.assigned" })), "ok");
 	assert.deepEqual(calls[0].opts, { agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true });
-	assert.match(calls[0].text, /^\[Mailbox\] 信串 T01abc 有指派給你（seq 3）。/);
+	assert.equal(
+		calls[0].text,
+		"[Mailbox] Thread T01abc has been assigned to you (seq 3).\nRead the whole thread before acting, then follow the Mailbox rules: reply in this thread; only its sender or assignee marks it done.",
+	);
 });
 
 test("a route of this agent wakes that session; a missing one falls back to msg:<thread_id>", async () => {
@@ -165,4 +169,11 @@ test("external mail and odd thread ids never reach OpenClaw", async () => {
 test("VERSION matches package.json", () => {
 	const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 	assert.equal(VERSION, pkg.version);
+});
+
+test("the Mailbox rules go only into the system prompt of served agents", () => {
+	const agents = new Set(["ada"]);
+	assert.deepEqual(rulesFor({ agentId: "ada" }, agents), { appendSystemContext: RULES });
+	assert.equal(rulesFor({ agentId: "athena" }, agents), undefined);
+	assert.equal(rulesFor({}, agents), undefined);
 });

@@ -6,7 +6,8 @@ Two parts in one package:
 - **Extension** (loaded by omp in every session): when the agent calls the mailbox `read` or `send` tool, it attaches
   `route: omp:<session id>`, replacing whatever the model wrote. Runs started by the wake service (`BEAKDROP_WAKE=1`)
   also send `route_replace: true` on `read`, so a forked or new conversation takes the thread over. Subagents send
-  no route.
+  no route. It also appends the Mailbox rules ([`prompts/rules.md`](../prompts/rules.md)) to the system prompt of
+  every turn; wake prompts use [`prompts/wake.md`](../prompts/wake.md).
   In an interactive (TUI) session it also listens on `~/.omp/run/beakdrop/<session id>.sock` (see
   [Direct delivery](#direct-delivery)); print runs (`omp -p`, including wake runs) and subagents do not.
 - **Wake service** (`dist/wake.js`, run as you by launchd on macOS or a systemd user service on Linux): pulls wake
@@ -84,7 +85,7 @@ wake runs.
 ### macOS
 
 ```sh
-omp plugin install omp-beakdrop@0.2.2        # exact version
+omp plugin install omp-beakdrop@0.3.0        # exact version
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600), then:
 bun ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 # without a separate bun, omp's embedded one works:
@@ -109,7 +110,7 @@ curl -fsSL https://omp.sh/install | sh
 # 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
 
 # 3. the plugin and the service
-~/.local/bin/omp plugin install omp-beakdrop@0.2.2
+~/.local/bin/omp plugin install omp-beakdrop@0.3.0
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
 BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 journalctl --user -u dev.beakdrop.omp-beakdrop.service -f
