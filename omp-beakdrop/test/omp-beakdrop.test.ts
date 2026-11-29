@@ -93,6 +93,17 @@ describe("config", () => {
 		expect(c.url).toBe("https://mail.example.com");
 		expect(c.identities[0]).toMatchObject({ mcpServer: "msg", roots: ["/srv/work"], tools: { internal: ["read", "grep", "glob"], external: [] } });
 	});
+	test("pollMinutes: optional number >= 0, per identity or top level", () => {
+		writeFileSync(file, JSON.stringify({ ...body, pollMinutes: 10, identities: [{ ...body.identities[0], pollMinutes: 0 }] }));
+		const c = loadConfig(file);
+		expect([c.pollMinutes, c.identities[0]!.pollMinutes]).toEqual([10, 0]);
+		for (const bad of [-1, "30", null]) {
+			writeFileSync(file, JSON.stringify({ ...body, pollMinutes: bad }));
+			expect(() => loadConfig(file)).toThrow("pollMinutes");
+			writeFileSync(file, JSON.stringify({ ...body, identities: [{ ...body.identities[0], pollMinutes: bad }] }));
+			expect(() => loadConfig(file)).toThrow("pollMinutes");
+		}
+	});
 	test("rejects relative roots and odd tool names", () => {
 		writeFileSync(file, JSON.stringify({ ...body, identities: [{ ...body.identities[0], roots: ["work"] }] }));
 		expect(() => loadConfig(file)).toThrow("roots");

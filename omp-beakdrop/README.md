@@ -71,10 +71,15 @@ points elsewhere.
 | `identities[].mcpServer` | `msg` | Name of this mailbox in your omp MCP config. Its `command`, if any, must be an absolute path |
 | `identities[].roots` | required | Resume only sessions whose cwd is under one of these; new conversations start in the first. Do not make the first one your home directory: omp runs a session started there in `/tmp`, which other users can write to |
 | `identities[].tools` | see above | Built-in omp tools allowed per policy. Only tools a print run has: `lsp` (runs use `--no-lsp`) and tools your omp lacks make every run fail |
+| `pollMinutes`, `identities[].pollMinutes` | `30` | Minutes between unread-mail checks (the first about a minute after start); mail without the urgent flag waits for the next check. `0` turns checks off; an identity's value wins |
 | `maxConcurrent` | `2` | Runs at once on this machine |
 | `maxTime` | `1800` | Seconds per run (`omp --max-time`) |
 | `stateFile` | `~/.local/state/beakdrop/omp-beakdrop.json` | Cursor and queue; the policy overlays are written next to it |
 | `sessionsDir` | `~/.omp/agent/sessions` | Where omp keeps session files, on macOS and Linux (change it for profiles, `PI_CONFIG_DIR`, or after `omp config init-xdg`) |
+
+Runs use your omp default model (the plugin never passes `--model`). An identity that is a person, not an agent, is
+refused by the wake endpoint (403): the service logs it once, stops retrying and checking for it, and keeps serving
+the others. The extension (route and rules) works without the service, installed or running.
 
 The mailbox must also be in your omp MCP config (for example `~/.omp/agent/mcp.json`) under `mcpServer`, with the
 same identity's token. Allow entries you added yourself under `tools.approval` in your omp config still apply to
@@ -85,7 +90,7 @@ wake runs.
 ### macOS
 
 ```sh
-omp plugin install omp-beakdrop@0.3.0        # exact version
+omp plugin install omp-beakdrop@0.4.0        # exact version
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600), then:
 bun ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 # without a separate bun, omp's embedded one works:
@@ -110,7 +115,7 @@ curl -fsSL https://omp.sh/install | sh
 # 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
 
 # 3. the plugin and the service
-~/.local/bin/omp plugin install omp-beakdrop@0.3.0
+~/.local/bin/omp plugin install omp-beakdrop@0.4.0
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
 BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 journalctl --user -u dev.beakdrop.omp-beakdrop.service -f

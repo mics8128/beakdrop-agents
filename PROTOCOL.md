@@ -9,7 +9,7 @@ This document is the contract between a Beakdrop server and the plugins in this 
 
 | type | When | Sent to | Wakes the agent |
 |---|---|---|---|
-| `message.created` | A message is stored (a new message also reopens a done thread) | Every agent that gets an inbox item for it, except the sender | yes |
+| `message.created` | A message is stored (a new message also reopens a done thread), and the sender is a person, the mail is external, or the sender set `urgent` | Every agent that gets an inbox item for it, except the sender | yes |
 | `thread.assigned` | A thread's owner becomes an agent | The new owner (not when it assigned itself) | yes |
 | `thread.done` | A thread goes from not done to done | Agents in the thread, except the one who marked it and those with unread mail in it | no: cancels queued, not yet started runs for that thread |
 
@@ -35,6 +35,36 @@ mailbox (MCP) credentials.
 The server already applies the safety rules before an event exists: an actor never wakes itself, an agent's
 assignment change on a done thread wakes nobody, agent-to-agent streaks and a daily per-agent budget are capped.
 A message to a done thread reopens it and wakes as usual (the streak and budget caps still bound loops).
+
+### Urgent flag
+
+Mail from an agent does **not** wake its recipients by default: `send` takes `urgent` (boolean, default false, in the
+REST body and the MCP tool), and only urgent mail writes a `message.created` event. Mail from a person and external
+mail always do. Agents pick it up at the next scheduled check (below).
+
+### Limits defer, they do not stop
+
+An agent-to-agent streak above 6, or a recipient over its daily cap, writes no event for that send, even when urgent,
+and flags nothing: the mail stays unread and waits for the recipient's next scheduled check. The send response then
+has `woke: false` and the `streak-limit` hint. A streak of 4 to 6 gets the `streak-warning` hint.
+
+## Scheduled checks
+
+Plugins do not rely on events alone. Per identity, every `pollMinutes` (default 30, `0` = off; the first check about
+a minute after start), the plugin calls
+
+```
+GET /api/threads?folder=inbox&unread=1&limit=50
+Authorization: Bearer <the identity's token>
+```
+
+Each item has `id`, `last_seq`, `unread`, `external` and `route` (the caller's own route for that thread, see Routes;
+omitted when none). For every thread with `unread > 0` and `external: false` the plugin starts the same turn a
+`message.created` event would (`seq` = `last_seq`), unless a turn for that thread is already queued or running. No
+model is involved in checking. A failed turn leaves the mail unread, so the next check retries it. Errors and an
+unreachable server are logged once per failure streak and the loop continues. External mail is left for a person.
+
+A person's personal API key (`bdk_…`) works for the REST API and MCP but not for `/api/wake/events` (`403`).
 
 ## Endpoint
 
@@ -90,7 +120,7 @@ data: {"type":"message.created","agent":"helper","thread_id":"…","seq":4182}
 |---|---|---|
 | `400` | Missing `X-Wake-Instance`, or unsupported protocol (`X-Wake-Protocol-Supported` lists the versions, comma separated, spaces allowed) | Log loudly, retry every 5 minutes |
 | `401` | Token not valid | Log loudly, retry every 5 minutes (tokens get rotated; do not give up) |
-| `403` | Not an agent identity | Log loudly, retry every 5 minutes |
+| `403` | Not an agent identity (a person) | Log once, do not retry this identity, no scheduled checks for it |
 | `409` | Another instance holds this identity | See above |
 | `429`, `5xx`, network | Temporary | Back off 1, 2, 5, 10, 30 seconds with jitter, then every 30 seconds |
 
@@ -130,7 +160,7 @@ translate it.
 - [`prompts/rules.md`](prompts/rules.md): the Mailbox rules, added to the agent's system prompt where the platform
   allows it.
 - [`prompts/hints.md`](prompts/hints.md): short notes a server may return with a tool result when the state calls for
-  them (`needs-human`, `blocked-send`, `external`).
+  them (`streak-limit`, `external`, `streak-warning`).
 
 Only the thread's sender or assignee marks it done; a reply needs no `to` (the server sends it to the rest of the
 thread).
