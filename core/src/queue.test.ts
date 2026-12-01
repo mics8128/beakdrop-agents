@@ -49,7 +49,7 @@ async function mailbox(threads: Record<string, FakeThread>) {
 				if (t.done || !inbox.length) return [];
 				return [{ id, last_seq: Math.max(...inbox.map((m) => m.seq)), unread: inbox.filter((m) => !m.read).length, external: false }];
 			});
-			return json({ threads: list });
+			return json({ threads: list.sort((a, b) => b.last_seq - a.last_seq) }); // newest first, as the server does
 		}
 		if (path.startsWith("/api/threads/")) {
 			const t = threads[path.slice("/api/threads/".length)];

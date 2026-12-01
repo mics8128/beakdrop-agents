@@ -292,7 +292,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 		const ids = state.identities[agent];
 		const handled = (ids.handled ??= {});
 		const listed = new Set<string>();
-		for (const t of threads) {
+		for (const t of threads.toReversed()) { // the server lists newest first; wake the oldest first
 			if (t.external || typeof t.id !== "string" || !Number.isSafeInteger(t.last_seq)) continue;
 			listed.add(t.id);
 			const items = ids.queue.filter((it) => it.event.thread_id === t.id);

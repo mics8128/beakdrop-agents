@@ -168,7 +168,7 @@ function startWake(options) {
     const ids = state.identities[agent];
     const handled = ids.handled ??= {};
     const listed = new Set;
-    for (const t of threads) {
+    for (const t of threads.toReversed()) {
       if (t.external || typeof t.id !== "string" || !Number.isSafeInteger(t.last_seq))
         continue;
       listed.add(t.id);
