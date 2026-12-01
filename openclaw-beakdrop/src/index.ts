@@ -4,19 +4,21 @@
 // A before_tool_call hook attaches the calling session as the route to mailbox send/read (MCP params, or
 // BEAKDROP_ROUTE for the msg CLI run through exec); a before_prompt_build hook appends the Mailbox rules
 // (prompts/rules.md) to those agents' system prompt. External mail never triggers a turn (v1). Besides live events,
-// core checks each mailbox for unread mail every pollMinutes and wakes the agent for what it finds.
+// core checks each mailbox for unread mail every pollMinutes and wakes the agent for what it finds. With perAgent,
+// core runs one mail turn per mailbox at a time (live events first, one extra place for them) and waits for it to
+// finish; scheduled checks then wake for mail newer than the last finished turn handled (see core startWake).
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, startWake } from "../../core/src/index.ts";
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.5.0";
+export const VERSION = "0.6.0";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
 interface Receipt {
 	accepted: Promise<{ ok: boolean; error?: unknown }>;
-	settled: Promise<{ status?: string; error?: unknown }>;
+	settled: Promise<{ status?: string; error?: unknown }>; // status: completed | failed | cancelled
 }
 export interface EnqueueApi {
 	runtime: {
@@ -61,6 +63,8 @@ interface Config {
 	identities: Array<{ agent: string; token: string; agentId?: string; pollMinutes?: number }>;
 	/** Minutes between unread-mail checks; an identity's own value wins. Default 30, 0 = off. */
 	pollMinutes?: number;
+	/** Mail turns at once per mailbox; 0 or unset: no limit (every thread runs at once). */
+	perAgent?: number;
 }
 
 /** Key of a thread with a turn handed to OpenClaw that has not settled yet; scheduled checks skip these. */
@@ -102,8 +106,11 @@ export function routeSessionKey(route: string | undefined, agentId: string): str
 // createIfMissing), or it is an isolated cron run that has ended.
 const GONE = /origin is missing|cron run has ended/i;
 
-export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a, inFlight = new Set<string>()) {
-	return async (ev: WakeEvent): Promise<TriggerResult> => {
+/**
+ * `wait`: resolve when the turn has finished ("retry" if it failed) or `signal` aborts, instead of once accepted.
+ */
+export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a, inFlight = new Set<string>(), wait = false) {
+	return async (ev: WakeEvent, signal?: AbortSignal): Promise<TriggerResult> => {
 		if (ev.external) {
 			log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
 			return "ok";
@@ -129,15 +136,23 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 				}
 				const key = inFlightKey(ev.agent, ev.thread_id);
 				inFlight.add(key);
+				const settled = r.settled.finally(() => inFlight.delete(key));
+				if (wait) {
+					const { promise: aborted, resolve } = Promise.withResolvers<undefined>();
+					if (signal?.aborted) resolve(undefined);
+					else signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					const s = await Promise.race([settled.catch(() => ({ status: "failed" })), aborted]);
+					if (s?.status !== "failed") return "ok";
+					log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id });
+					return "retry";
+				}
 				// Done once accepted: the Gateway resumes an interrupted turn itself after a restart, so waiting for
 				// settled and retrying would run the event twice.
 				// A failed turn leaves the mail unread, so the next scheduled check wakes the agent again.
-				r.settled
-					.then(
-						(s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }),
-						() => {},
-					)
-					.finally(() => inFlight.delete(key));
+				settled.then(
+					(s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }),
+					() => {},
+				);
 				return "ok";
 			} catch (e) {
 				if (routed && GONE.test(String(e))) return "missing";
@@ -208,6 +223,7 @@ export function parseConfig(raw: unknown): Config | string {
 		if (!validPoll(i.pollMinutes)) return `pollMinutes of ${i.agent} must be a number >= 0`;
 	}
 	if (!validPoll(c.pollMinutes)) return "pollMinutes must be a number >= 0";
+	if (!validPoll(c.perAgent) || !Number.isInteger(c.perAgent ?? 0)) return "perAgent must be a whole number >= 0";
 	return c as Config;
 }
 
@@ -244,14 +260,15 @@ export default {
 					url: cfg.url,
 					identities: cfg.identities,
 					pollMinutes: cfg.pollMinutes,
+					perAgent: cfg.perAgent,
 					inFlight: (agent, thread) => inFlight.has(inFlightKey(agent, thread)),
 					client: `${ID}/${VERSION}`,
 					// Outside the install dir, which every update replaces.
 					stateFile: join(ctx.stateDir, "beakdrop", `${ID}.json`),
-					// Runs end at "accepted"; OpenClaw itself queues turns per session.
+					// Without perAgent runs end at "accepted"; OpenClaw itself queues turns per session.
 					maxConcurrent: Number.POSITIVE_INFINITY,
 					log,
-					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight),
+					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0),
 				});
 			},
 			async stop() {

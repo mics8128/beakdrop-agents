@@ -49,14 +49,24 @@ export interface WakeOptions extends CoreConfig {
 	stateFile: string;
 	/**
 	 * Starts one agent turn for a message.created or thread.assigned event (thread.done never reaches it; core uses it
-	 * to cancel queued work). Resolve after the turn is handed off or finished; `signal` aborts on stop().
-	 * Runs for the same conversation never overlap: a new event during a run queues one more run after it.
+	 * to cancel queued work). Resolve after the turn is handed off or finished (with `perAgent`: finished); `signal`
+	 * aborts on stop(). Runs for the same conversation never overlap: a new event during a run queues one more run after it.
 	 */
 	trigger(event: WakeEvent, signal: AbortSignal): Promise<TriggerResult>;
 	/** Conversation a run belongs to, for the no-overlap rule. Default: event.route ?? event.thread_id. */
 	conversation?(event: WakeEvent): string;
 	/** Machine-wide limit on concurrent triggers. Default 2; OpenClaw passes Infinity (it queues per session). */
 	maxConcurrent?: number;
+	/**
+	 * Turns at once per identity (0 or unset: no such limit). When set, `trigger` resolves when the turn has finished,
+	 * and: live events (mail from people, external, urgent) wait QUEUE_TIMES.urgentDelayMs to coalesce, go first and
+	 * may use one extra turn; a turn running longer than softTimeoutMs stops holding its place; scheduled checks wake
+	 * for inbox mail newer than what a finished turn handled (IdentityState.handled), not for unread mail; a turn that
+	 * ended with no reply, done or assignment change is woken once more after recheckMs, then listed as unanswered.
+	 */
+	perAgent?: number;
+	/** Overrides of QUEUE_TIMES (tests shorten them). */
+	queueTimes?: Partial<typeof QUEUE_TIMES>;
 	/** Per identity: at most `max` trigger starts per `windowMs`. Default 20 per 10 minutes. */
 	rate?: { max: number; windowMs: number };
 	/** Default: console. */
@@ -90,6 +100,10 @@ export interface IdentityState {
 	/** Last event id received; may go down after a server restore. */
 	cursor?: number;
 	queue: QueueItem[];
+	/** perAgent: per thread, the newest incoming message seq a finished turn was woken for. */
+	handled?: Record<string, number>;
+	/** perAgent: threads whose turn and recheck both ended with no reply, done or assignment change. */
+	unanswered?: Record<string, { seq: number; at: number }>;
 }
 
 export interface QueueItem {
@@ -97,14 +111,24 @@ export interface QueueItem {
 	attempts: number;
 	/** Epoch ms of the next attempt. */
 	nextAt: number;
-	/** Set while a trigger runs; on startup such items run again and count as an attempt. */
+	/** Set while a trigger runs; on startup such items run again and count as an attempt (perAgent: are dropped). */
 	running?: boolean;
+	/** perAgent: from a live event; runs first. */
+	urgent?: boolean;
+	/** perAgent: the second wake after a turn that ended with no action. */
+	recheck?: boolean;
+	/** Epoch ms the running trigger started. */
+	startedAt?: number;
 }
 
 /** Retry delays after a "retry" result; after the last one the item is dropped and logged. */
 export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
 
 export const DEFAULT_POLL_MINUTES = 30;
+
+export const QUEUE_TIMES = { urgentDelayMs: 10_000, softTimeoutMs: 10 * 60_000, recheckMs: 2 * 3600_000 };
+/** perAgent scheduled checks list at most this many undone inbox threads (the server's maximum). */
+const TRACKED_LIMIT = 200;
 
 const NET_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const CONFLICT_BACKOFF_MS = [2_000, 5_000, 15_000, 60_000];
@@ -170,15 +194,21 @@ export function startWake(options: WakeOptions): WakeHandle {
 	const conversation = o.conversation ?? ((e: WakeEvent) => e.route ?? e.thread_id);
 	const base = o.url.replace(/\/+$/, "");
 	const instance = randomUUID();
+	const perAgent = o.perAgent ?? 0;
+	const times = { ...QUEUE_TIMES, ...o.queueTimes };
+	const tokens = new Map(o.identities.map((i) => [i.agent, i.token]));
 
 	const state = loadState(o.stateFile, log);
 	for (const { agent } of o.identities) state.identities[agent] ??= { queue: [] };
-	// Items running when the last process died: count that as an attempt and run them again.
+	// Items running when the last process died: count that as an attempt and run them again. perAgent: drop them, the
+	// Gateway resumes a turn it accepted and the next scheduled check wakes for mail that is still unhandled.
 	for (const [agent, ids] of Object.entries(state.identities)) {
 		ids.queue = ids.queue.filter((it) => {
 			if (!it.running) return true;
 			it.running = false;
+			delete it.startedAt;
 			it.attempts++;
+			if (perAgent > 0) return false;
 			if (it.attempts <= RETRY_DELAYS_MS.length) return true;
 			log.error("dropping event after retries", { agent, event: it.event.id, thread: it.event.thread_id });
 			return false;
@@ -207,35 +237,99 @@ export function startWake(options: WakeOptions): WakeHandle {
 		if (fromStream) ids.cursor = ev.id;
 		if (ev.type === "thread.done") {
 			ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
+			if (ids.unanswered) delete ids.unanswered[ev.thread_id];
 		} else if (ev.type === "message.created" || ev.type === "thread.assigned") {
 			// Coalesce: one waiting run per thread is enough, the agent rereads the whole thread.
+			const urgent = perAgent > 0 && fromStream;
+			const nextAt = Date.now() + (urgent ? times.urgentDelayMs : 0);
 			const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id);
-			if (waiting) Object.assign(waiting, { event: ev, attempts: 0, nextAt: Date.now() });
-			else ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
+			if (!waiting) ids.queue.push({ event: ev, attempts: 0, nextAt, ...(urgent ? { urgent } : {}) });
+			else if (perAgent > 0) Object.assign(waiting, { event: ev, attempts: 0, nextAt: Math.min(waiting.nextAt, nextAt), urgent: urgent || !!waiting.urgent, recheck: false });
+			else Object.assign(waiting, { event: ev, attempts: 0, nextAt });
 		}
 		save();
 		pump();
 	}
 
-	/** Scheduled check: unread, non-external inbox threads become synthesized message.created events (id 0, no cursor). */
+	type ListedThread = { id: string; last_seq: number; unread: number; external: boolean; route?: string };
+
+	/** Scheduled check: inbox threads to wake for become synthesized message.created events (id 0, no cursor). */
 	async function poll(agent: string, token: string) {
 		try {
-			const res = await fetch(`${base}/api/threads?folder=inbox&unread=1&limit=50`, {
+			const query = perAgent > 0 ? `undone=1&limit=${TRACKED_LIMIT}` : "unread=1&limit=50";
+			const res = await fetch(`${base}/api/threads?folder=inbox&${query}`, {
 				headers: { Authorization: `Bearer ${token}`, "X-Wake-Client": o.client },
 				signal: connAbort.signal,
 			});
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			const body = (await res.json()) as { threads?: Array<{ id: string; last_seq: number; unread: number; external: boolean; route?: string }> };
+			const body = (await res.json()) as { threads?: ListedThread[] };
 			pollFailing.delete(agent);
+			if (perAgent > 0) return pollTracked(agent, body.threads ?? []);
 			for (const t of body.threads ?? []) {
 				if (!(t.unread > 0) || t.external || typeof t.id !== "string") continue;
 				if (state.identities[agent].queue.some((it) => it.event.thread_id === t.id) || o.inFlight?.(agent, t.id)) continue;
-				enqueue(agent, { id: 0, type: "message.created", agent, thread_id: t.id, seq: t.last_seq, external: false, ...(t.route ? { route: t.route } : {}) }, false);
+				enqueue(agent, synthesized(agent, t), false);
 			}
 		} catch (e) {
 			if (connAbort.signal.aborted || pollFailing.has(agent)) return;
 			pollFailing.add(agent); // once per failure streak; the machine may simply be offline
 			log.warn("unread check failed", { agent, error: String(e) });
+		}
+	}
+
+	const synthesized = (agent: string, t: ListedThread): WakeEvent => ({
+		id: 0,
+		type: "message.created",
+		agent,
+		thread_id: t.id,
+		seq: t.last_seq,
+		external: false,
+		...(t.route ? { route: t.route } : {}),
+	});
+
+	/** perAgent: wake for undone threads whose newest inbox message is newer than what a finished turn handled. */
+	function pollTracked(agent: string, threads: ListedThread[]) {
+		const ids = state.identities[agent];
+		const handled = (ids.handled ??= {});
+		const listed = new Set<string>();
+		for (const t of threads) {
+			if (t.external || typeof t.id !== "string" || !Number.isSafeInteger(t.last_seq)) continue;
+			listed.add(t.id);
+			const items = ids.queue.filter((it) => it.event.thread_id === t.id);
+			if (items.some((it) => it.running) || o.inFlight?.(agent, t.id)) continue;
+			// Read before core tracked it (first start, a reset state file): count it as handled.
+			if (handled[t.id] === undefined && !(t.unread > 0)) handled[t.id] = t.last_seq;
+			if (t.last_seq <= (handled[t.id] ?? 0) || items.some((it) => it.event.seq >= t.last_seq)) continue;
+			enqueue(agent, synthesized(agent, t), false);
+		}
+		// A complete list: forget threads no longer in it (done, moved); mail that reopens one wakes as new.
+		if (threads.length < TRACKED_LIMIT) {
+			for (const id of Object.keys(handled)) if (!listed.has(id)) delete handled[id];
+			for (const id of Object.keys(ids.unanswered ?? {})) if (!listed.has(id)) delete ids.unanswered?.[id];
+		}
+		save();
+	}
+
+	type ThreadInfo = { done: boolean; assignee: string; incoming: number; sent: number };
+
+	/** The thread as this identity sees it: newest seq received and sent. undefined when it cannot be read. */
+	async function threadInfo(agent: string, thread: string): Promise<ThreadInfo | undefined> {
+		try {
+			const res = await fetch(`${base}/api/threads/${encodeURIComponent(thread)}`, {
+				headers: { Authorization: `Bearer ${tokens.get(agent)}`, "X-Wake-Client": o.client },
+				signal: connAbort.signal,
+			});
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const body = (await res.json()) as { thread: { done: boolean; assignee?: string }; messages: Array<{ seq: number; folder: string }> };
+			const info = { done: !!body.thread.done, assignee: body.thread.assignee ?? "", incoming: 0, sent: 0 };
+			for (const m of body.messages) {
+				if (m.folder === "sent") info.sent = Math.max(info.sent, m.seq);
+				else info.incoming = Math.max(info.incoming, m.seq);
+			}
+			return info;
+		} catch (e) {
+			if (!connAbort.signal.aborted) log.warn("thread check failed", { agent, thread, error: String(e) });
+			return undefined;
 		}
 	}
 
@@ -259,11 +353,16 @@ export function startWake(options: WakeOptions): WakeHandle {
 		for (const [agent, ids] of Object.entries(state.identities)) {
 			const recent = (starts.get(agent) ?? []).filter((t) => now - t < rate.windowMs);
 			starts.set(agent, recent);
-			for (const it of [...ids.queue].sort((a, b) => a.nextAt - b.nextAt)) {
+			// perAgent: live events first; then by time.
+			const order = [...ids.queue].sort((a, b) => Number(!!b.urgent) - Number(!!a.urgent) || a.nextAt - b.nextAt);
+			for (const it of order) {
 				if (active >= maxConcurrent) return;
 				if (recent.length >= rate.max) break;
 				const key = `${agent}\0${conversation(it.event)}`;
 				if (it.running || it.nextAt > now || busy.has(key)) continue;
+				// A turn past softTimeoutMs keeps running but no longer holds a place.
+				const holding = perAgent > 0 ? ids.queue.filter((x) => x.running && now - (x.startedAt ?? 0) < times.softTimeoutMs).length : 0;
+				if (perAgent > 0 && holding >= perAgent + (it.urgent ? 1 : 0)) continue;
 				recent.push(now);
 				run(agent, ids, it, key);
 			}
@@ -272,26 +371,41 @@ export function startWake(options: WakeOptions): WakeHandle {
 
 	function run(agent: string, ids: IdentityState, it: QueueItem, key: string) {
 		it.running = true;
+		it.startedAt = Date.now();
 		active++;
 		busy.add(key);
 		save();
+		const drop = () => (ids.queue = ids.queue.filter((x) => x !== it));
 		const p = (async () => {
-			let result: TriggerResult;
-			try {
-				result = await o.trigger(it.event, runAbort.signal);
-			} catch (e) {
-				log.warn("trigger failed", { agent, event: it.event.id, error: String(e) });
-				result = "retry";
+			const ev = it.event;
+			const tracked = perAgent > 0 && !ev.external;
+			const before = tracked ? await threadInfo(agent, ev.thread_id) : undefined;
+			// Done, or our reply is newer than every message we received: nothing left to wake for.
+			const settledAlready = !!before && (before.done || (ev.type === "message.created" && before.sent > before.incoming));
+			let result: TriggerResult = "ok";
+			if (!settledAlready && !runAbort.signal.aborted) {
+				try {
+					result = await o.trigger(ev, runAbort.signal);
+				} catch (e) {
+					log.warn("trigger failed", { agent, event: ev.id, error: String(e) });
+					result = "retry";
+				}
 			}
+			// Still marked running while the thread is reread, so mail arriving now queues a new item.
+			const after = tracked && result === "ok" && !settledAlready && !runAbort.signal.aborted ? await threadInfo(agent, ev.thread_id) : before;
 			it.running = false;
-			if (result === "ok") {
-				ids.queue = ids.queue.filter((x) => x !== it);
+			delete it.startedAt;
+			if (tracked && runAbort.signal.aborted) {
+				drop(); // see the startup note: not run twice
+			} else if (result === "ok") {
+				if (tracked) settle(agent, ids, it, before, after);
+				else drop();
 			} else if (!runAbort.signal.aborted) {
 				// Aborted by stop(): keep the item as is, it runs again next start.
 				it.attempts++;
 				if (it.attempts > RETRY_DELAYS_MS.length) {
-					log.error("dropping event after retries", { agent, event: it.event.id, thread: it.event.thread_id });
-					ids.queue = ids.queue.filter((x) => x !== it);
+					log.error("dropping event after retries", { agent, event: ev.id, thread: ev.thread_id });
+					drop();
 				} else {
 					it.nextAt = Date.now() + RETRY_DELAYS_MS[it.attempts - 1];
 				}
@@ -306,6 +420,29 @@ export function startWake(options: WakeOptions): WakeHandle {
 			if (running.size === 0) idle?.();
 			pump();
 		});
+	}
+
+	/**
+	 * perAgent, after a finished turn: record what it handled. No reply, done or assignment change: wake once more
+	 * after recheckMs (a new message replaces that wake); the second time list the thread as unanswered.
+	 */
+	function settle(agent: string, ids: IdentityState, it: QueueItem, before: ThreadInfo | undefined, after: ThreadInfo | undefined) {
+		const thread = it.event.thread_id;
+		const seen = before ? before.incoming : it.event.seq;
+		const handled = (ids.handled ??= {});
+		handled[thread] = Math.max(handled[thread] ?? 0, seen);
+		const acted = !!after && (after.done || after.sent > seen || (!!before && after.assignee !== before.assignee));
+		if (acted) {
+			if (ids.unanswered) delete ids.unanswered[thread];
+			ids.queue = ids.queue.filter((x) => x !== it);
+		} else if (!it.recheck) {
+			Object.assign(it, { attempts: 0, nextAt: Date.now() + times.recheckMs, urgent: false, recheck: true });
+			log.info("turn ended without reply; waking again later", { agent, thread, seq: seen });
+		} else {
+			ids.queue = ids.queue.filter((x) => x !== it);
+			if (after) (ids.unanswered ??= {})[thread] = { seq: seen, at: Date.now() };
+			log.warn("read without action", { agent, thread, seq: seen });
+		}
 	}
 
 	/** One connection; resolves with the HTTP status, or 0 for a network error / watchdog. */

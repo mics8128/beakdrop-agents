@@ -214,3 +214,37 @@ test("config: pollMinutes is a number >= 0, top level or per identity", () => {
 		assert.equal(typeof parseConfig({ ...base, identities: [{ agent: "ada", token: "t", pollMinutes: bad }] }), "string");
 	}
 });
+
+test("wait: the trigger resolves when the turn settles, retry if it failed, at once on abort", async () => {
+	const turn = () => {
+		const settle = Promise.withResolvers<{ status: string }>();
+		const api: EnqueueApi = {
+			runtime: { system: { enqueueSessionEvent: () => ({ accepted: Promise.resolve({ ok: true }), settled: settle.promise }) } },
+		};
+		return { settle, trigger: makeTrigger(api, quiet, (a) => a, new Set(), true) };
+	};
+	let done = false;
+	const a = turn();
+	const p = a.trigger(ev(), new AbortController().signal).then((r) => ((done = true), r));
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(done, false, "accepted is not enough");
+	a.settle.resolve({ status: "completed" });
+	assert.equal(await p, "ok");
+
+	const b = turn();
+	const pb = b.trigger(ev(), new AbortController().signal);
+	b.settle.resolve({ status: "failed" });
+	assert.equal(await pb, "retry");
+
+	const ac = new AbortController();
+	const pc = turn().trigger(ev(), ac.signal);
+	ac.abort();
+	assert.equal(await pc, "ok");
+});
+
+test("config: perAgent is a whole number >= 0", () => {
+	const base = { url: "https://m.example.com", identities: [{ agent: "ada", token: "t" }] };
+	assert.equal(typeof parseConfig({ ...base, perAgent: 1 }), "object");
+	assert.equal(typeof parseConfig({ ...base, perAgent: 0 }), "object");
+	for (const bad of [-1, 1.5, "1", Number.NaN]) assert.equal(typeof parseConfig({ ...base, perAgent: bad }), "string");
+});

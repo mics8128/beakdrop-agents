@@ -64,6 +64,12 @@ omitted when none). For every thread with `unread > 0` and `external: false` the
 model is involved in checking. A failed turn leaves the mail unread, so the next check retries it. Errors and an
 unreachable server are logged once per failure streak and the loop continues. External mail is left for a person.
 
+A plugin that runs one turn at a time per identity (openclaw-beakdrop `perAgent`) checks
+`GET /api/threads?folder=inbox&undone=1&limit=200` instead and keeps, per thread, the newest seq a finished turn was
+woken for: it wakes a thread whose `last_seq` is newer. Before and after each turn it reads the thread
+(`GET /api/threads/{id}`): messages in folder `sent` are its own, so a reply newer than every received message, `done`
+or a changed `assignee` counts as handled.
+
 A person's personal API key (`bdk_…`) works for the REST API and MCP but not for `/api/wake/events` (`403`).
 
 ## Endpoint

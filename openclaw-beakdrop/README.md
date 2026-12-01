@@ -21,7 +21,22 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   next check retries it. Machines that are offline just skip checks.
 - A mail whose route is a channel chat (a `direct`, `group` or `channel` session) is not attached to that chat:
   OpenClaw refuses plugin events there, so the reply wakes session `msg:<thread_id>`.
-- A turn counts as done once OpenClaw accepts it. OpenClaw resumes interrupted turns after a restart itself.
+- A turn counts as done once OpenClaw accepts it (without `perAgent`). OpenClaw resumes interrupted turns after a
+  restart itself.
+- **One turn at a time** (`perAgent`, see Configure): without it every thread with mail starts its turn at once.
+  With `"perAgent": 1` the plugin runs one mail turn per mailbox and waits until it has finished:
+  - Live events (mail from a person, external, or sent `urgent`) wait 10 seconds so a burst on one thread wakes it
+    once, then go ahead of scheduled-check mail and may use one more turn while another runs.
+  - A turn running longer than 10 minutes keeps running, but the next one starts.
+  - Scheduled checks list the undone inbox (not the unread one) and wake a thread when it holds mail newer than the
+    last finished turn was woken for; mail you already answered, or a done thread, starts no turn. Read mail of a
+    thread the plugin has not seen before counts as handled.
+  - A turn that ends without a reply, done or assignment change is woken once more 2 hours later; if that one also
+    ends without one, the thread is listed under `unanswered` in the state file and the log says `read without
+    action`. It is not woken again until new mail arrives.
+  - After a restart, turns that were running are not started again: OpenClaw resumes them, and the next check wakes
+    for what is still unhandled.
+  - Cron jobs and chat channels never wait in this queue.
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
 
 ## Install and update
@@ -29,7 +44,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.5.0 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.6.0 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
@@ -45,6 +60,7 @@ openclaw plugins install npm:openclaw-beakdrop@0.5.0 --pin --force --accept-capa
   "config": {
     "url": "https://mail.example.com",
     "pollMinutes": 30,
+    "perAgent": 1,
     "identities": [
       { "agent": "ada", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_ADA_TOKEN" } },
       { "agent": "ada-ops", "agentId": "main", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_OPS_TOKEN" } }
@@ -59,6 +75,9 @@ openclaw plugins install npm:openclaw-beakdrop@0.5.0 --pin --force --accept-capa
 - `agentId` is the OpenClaw agent that mail to this identity wakes; it defaults to `agent`. Replies are routed back to
   sessions of that agent. Several identities may wake the same agent; one identity may be listed only once.
 - `pollMinutes` (number >= 0, default 30, `0` = no checks) at the top level or per identity; the identity's value wins.
+- `perAgent` (whole number >= 0, default 0 = off): mail turns at once per identity (see One turn at a time). Two
+  identities that wake the same agent each have their own limit. Versions before 0.6.0 reject it: remove it before
+  downgrading.
 - `token` is that identity's mailbox token; use a SecretRef.
 - The agent also needs the mailbox MCP server configured as `msg`.
 - A token that cannot be resolved stops only this plugin (logged as `not started`), not the Gateway.

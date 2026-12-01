@@ -8,6 +8,8 @@ import { dirname } from "node:path";
 var PROTOCOL_VERSION = 1;
 var RETRY_DELAYS_MS = [60000, 5 * 60000, 15 * 60000];
 var DEFAULT_POLL_MINUTES = 30;
+var QUEUE_TIMES = { urgentDelayMs: 1e4, softTimeoutMs: 10 * 60000, recheckMs: 2 * 3600000 };
+var TRACKED_LIMIT = 200;
 var NET_BACKOFF_MS = [1000, 2000, 5000, 1e4, 30000];
 var CONFLICT_BACKOFF_MS = [2000, 5000, 15000, 60000];
 var AUTH_BACKOFF_MS = 5 * 60000;
@@ -67,6 +69,9 @@ function startWake(options) {
   const conversation = o.conversation ?? ((e) => e.route ?? e.thread_id);
   const base = o.url.replace(/\/+$/, "");
   const instance = randomUUID();
+  const perAgent = o.perAgent ?? 0;
+  const times = { ...QUEUE_TIMES, ...o.queueTimes };
+  const tokens = new Map(o.identities.map((i) => [i.agent, i.token]));
   const state = loadState(o.stateFile, log);
   for (const { agent } of o.identities)
     state.identities[agent] ??= { queue: [] };
@@ -75,7 +80,10 @@ function startWake(options) {
       if (!it.running)
         return true;
       it.running = false;
+      delete it.startedAt;
       it.attempts++;
+      if (perAgent > 0)
+        return false;
       if (it.attempts <= RETRY_DELAYS_MS.length)
         return true;
       log.error("dropping event after retries", { agent, event: it.event.id, thread: it.event.thread_id });
@@ -104,19 +112,26 @@ function startWake(options) {
       ids.cursor = ev.id;
     if (ev.type === "thread.done") {
       ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
+      if (ids.unanswered)
+        delete ids.unanswered[ev.thread_id];
     } else if (ev.type === "message.created" || ev.type === "thread.assigned") {
+      const urgent = perAgent > 0 && fromStream;
+      const nextAt = Date.now() + (urgent ? times.urgentDelayMs : 0);
       const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id);
-      if (waiting)
-        Object.assign(waiting, { event: ev, attempts: 0, nextAt: Date.now() });
+      if (!waiting)
+        ids.queue.push({ event: ev, attempts: 0, nextAt, ...urgent ? { urgent } : {} });
+      else if (perAgent > 0)
+        Object.assign(waiting, { event: ev, attempts: 0, nextAt: Math.min(waiting.nextAt, nextAt), urgent: urgent || !!waiting.urgent, recheck: false });
       else
-        ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
+        Object.assign(waiting, { event: ev, attempts: 0, nextAt });
     }
     save();
     pump();
   }
   async function poll(agent, token) {
     try {
-      const res = await fetch(`${base}/api/threads?folder=inbox&unread=1&limit=50`, {
+      const query = perAgent > 0 ? `undone=1&limit=${TRACKED_LIMIT}` : "unread=1&limit=50";
+      const res = await fetch(`${base}/api/threads?folder=inbox&${query}`, {
         headers: { Authorization: `Bearer ${token}`, "X-Wake-Client": o.client },
         signal: connAbort.signal
       });
@@ -124,18 +139,79 @@ function startWake(options) {
         throw new Error(`HTTP ${res.status}`);
       const body = await res.json();
       pollFailing.delete(agent);
+      if (perAgent > 0)
+        return pollTracked(agent, body.threads ?? []);
       for (const t of body.threads ?? []) {
         if (!(t.unread > 0) || t.external || typeof t.id !== "string")
           continue;
         if (state.identities[agent].queue.some((it) => it.event.thread_id === t.id) || o.inFlight?.(agent, t.id))
           continue;
-        enqueue(agent, { id: 0, type: "message.created", agent, thread_id: t.id, seq: t.last_seq, external: false, ...t.route ? { route: t.route } : {} }, false);
+        enqueue(agent, synthesized(agent, t), false);
       }
     } catch (e) {
       if (connAbort.signal.aborted || pollFailing.has(agent))
         return;
       pollFailing.add(agent);
       log.warn("unread check failed", { agent, error: String(e) });
+    }
+  }
+  const synthesized = (agent, t) => ({
+    id: 0,
+    type: "message.created",
+    agent,
+    thread_id: t.id,
+    seq: t.last_seq,
+    external: false,
+    ...t.route ? { route: t.route } : {}
+  });
+  function pollTracked(agent, threads) {
+    const ids = state.identities[agent];
+    const handled = ids.handled ??= {};
+    const listed = new Set;
+    for (const t of threads) {
+      if (t.external || typeof t.id !== "string" || !Number.isSafeInteger(t.last_seq))
+        continue;
+      listed.add(t.id);
+      const items = ids.queue.filter((it) => it.event.thread_id === t.id);
+      if (items.some((it) => it.running) || o.inFlight?.(agent, t.id))
+        continue;
+      if (handled[t.id] === undefined && !(t.unread > 0))
+        handled[t.id] = t.last_seq;
+      if (t.last_seq <= (handled[t.id] ?? 0) || items.some((it) => it.event.seq >= t.last_seq))
+        continue;
+      enqueue(agent, synthesized(agent, t), false);
+    }
+    if (threads.length < TRACKED_LIMIT) {
+      for (const id of Object.keys(handled))
+        if (!listed.has(id))
+          delete handled[id];
+      for (const id of Object.keys(ids.unanswered ?? {}))
+        if (!listed.has(id))
+          delete ids.unanswered?.[id];
+    }
+    save();
+  }
+  async function threadInfo(agent, thread) {
+    try {
+      const res = await fetch(`${base}/api/threads/${encodeURIComponent(thread)}`, {
+        headers: { Authorization: `Bearer ${tokens.get(agent)}`, "X-Wake-Client": o.client },
+        signal: connAbort.signal
+      });
+      if (!res.ok)
+        throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      const info = { done: !!body.thread.done, assignee: body.thread.assignee ?? "", incoming: 0, sent: 0 };
+      for (const m of body.messages) {
+        if (m.folder === "sent")
+          info.sent = Math.max(info.sent, m.seq);
+        else
+          info.incoming = Math.max(info.incoming, m.seq);
+      }
+      return info;
+    } catch (e) {
+      if (!connAbort.signal.aborted)
+        log.warn("thread check failed", { agent, thread, error: String(e) });
+      return;
     }
   }
   const pollFailing = new Set;
@@ -159,13 +235,17 @@ function startWake(options) {
     for (const [agent, ids] of Object.entries(state.identities)) {
       const recent = (starts.get(agent) ?? []).filter((t) => now - t < rate.windowMs);
       starts.set(agent, recent);
-      for (const it of [...ids.queue].sort((a, b) => a.nextAt - b.nextAt)) {
+      const order = [...ids.queue].sort((a, b) => Number(!!b.urgent) - Number(!!a.urgent) || a.nextAt - b.nextAt);
+      for (const it of order) {
         if (active >= maxConcurrent)
           return;
         if (recent.length >= rate.max)
           break;
         const key = `${agent}\x00${conversation(it.event)}`;
         if (it.running || it.nextAt > now || busy.has(key))
+          continue;
+        const holding = perAgent > 0 ? ids.queue.filter((x) => x.running && now - (x.startedAt ?? 0) < times.softTimeoutMs).length : 0;
+        if (perAgent > 0 && holding >= perAgent + (it.urgent ? 1 : 0))
           continue;
         recent.push(now);
         run(agent, ids, it, key);
@@ -174,25 +254,40 @@ function startWake(options) {
   }
   function run(agent, ids, it, key) {
     it.running = true;
+    it.startedAt = Date.now();
     active++;
     busy.add(key);
     save();
+    const drop = () => ids.queue = ids.queue.filter((x) => x !== it);
     const p = (async () => {
-      let result;
-      try {
-        result = await o.trigger(it.event, runAbort.signal);
-      } catch (e) {
-        log.warn("trigger failed", { agent, event: it.event.id, error: String(e) });
-        result = "retry";
+      const ev = it.event;
+      const tracked = perAgent > 0 && !ev.external;
+      const before = tracked ? await threadInfo(agent, ev.thread_id) : undefined;
+      const settledAlready = !!before && (before.done || ev.type === "message.created" && before.sent > before.incoming);
+      let result = "ok";
+      if (!settledAlready && !runAbort.signal.aborted) {
+        try {
+          result = await o.trigger(ev, runAbort.signal);
+        } catch (e) {
+          log.warn("trigger failed", { agent, event: ev.id, error: String(e) });
+          result = "retry";
+        }
       }
+      const after = tracked && result === "ok" && !settledAlready && !runAbort.signal.aborted ? await threadInfo(agent, ev.thread_id) : before;
       it.running = false;
-      if (result === "ok") {
-        ids.queue = ids.queue.filter((x) => x !== it);
+      delete it.startedAt;
+      if (tracked && runAbort.signal.aborted) {
+        drop();
+      } else if (result === "ok") {
+        if (tracked)
+          settle(agent, ids, it, before, after);
+        else
+          drop();
       } else if (!runAbort.signal.aborted) {
         it.attempts++;
         if (it.attempts > RETRY_DELAYS_MS.length) {
-          log.error("dropping event after retries", { agent, event: it.event.id, thread: it.event.thread_id });
-          ids.queue = ids.queue.filter((x) => x !== it);
+          log.error("dropping event after retries", { agent, event: ev.id, thread: ev.thread_id });
+          drop();
         } else {
           it.nextAt = Date.now() + RETRY_DELAYS_MS[it.attempts - 1];
         }
@@ -208,6 +303,26 @@ function startWake(options) {
         idle?.();
       pump();
     });
+  }
+  function settle(agent, ids, it, before, after) {
+    const thread = it.event.thread_id;
+    const seen = before ? before.incoming : it.event.seq;
+    const handled = ids.handled ??= {};
+    handled[thread] = Math.max(handled[thread] ?? 0, seen);
+    const acted = !!after && (after.done || after.sent > seen || !!before && after.assignee !== before.assignee);
+    if (acted) {
+      if (ids.unanswered)
+        delete ids.unanswered[thread];
+      ids.queue = ids.queue.filter((x) => x !== it);
+    } else if (!it.recheck) {
+      Object.assign(it, { attempts: 0, nextAt: Date.now() + times.recheckMs, urgent: false, recheck: true });
+      log.info("turn ended without reply; waking again later", { agent, thread, seq: seen });
+    } else {
+      ids.queue = ids.queue.filter((x) => x !== it);
+      if (after)
+        (ids.unanswered ??= {})[thread] = { seq: seen, at: Date.now() };
+      log.warn("read without action", { agent, thread, seq: seen });
+    }
   }
   async function connect(agent, token) {
     const ac = new AbortController;
@@ -395,7 +510,7 @@ Read the whole thread before acting, then follow the Mailbox rules: reply in thi
 };
 
 // src/index.ts
-var VERSION = "0.5.0";
+var VERSION = "0.6.0";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 function prompt(ev) {
@@ -419,8 +534,8 @@ function routeSessionKey(route, agentId) {
   return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
 }
 var GONE = /origin is missing|cron run has ended/i;
-function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set) {
-  return async (ev) => {
+function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = false) {
+  return async (ev, signal) => {
     if (ev.external) {
       log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
       return "ok";
@@ -446,7 +561,20 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set) {
         }
         const key = inFlightKey(ev.agent, ev.thread_id);
         inFlight.add(key);
-        r.settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }), () => {}).finally(() => inFlight.delete(key));
+        const settled = r.settled.finally(() => inFlight.delete(key));
+        if (wait) {
+          const { promise: aborted, resolve } = Promise.withResolvers();
+          if (signal?.aborted)
+            resolve(undefined);
+          else
+            signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+          const s = await Promise.race([settled.catch(() => ({ status: "failed" })), aborted]);
+          if (s?.status !== "failed")
+            return "ok";
+          log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id });
+          return "retry";
+        }
+        settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }), () => {});
         return "ok";
       } catch (e) {
         if (routed && GONE.test(String(e)))
@@ -511,6 +639,8 @@ function parseConfig(raw) {
   }
   if (!validPoll(c.pollMinutes))
     return "pollMinutes must be a number >= 0";
+  if (!validPoll(c.perAgent) || !Number.isInteger(c.perAgent ?? 0))
+    return "perAgent must be a whole number >= 0";
   return c;
 }
 var fieldsLogger = (l) => {
@@ -546,12 +676,13 @@ var src_default = {
           url: cfg.url,
           identities: cfg.identities,
           pollMinutes: cfg.pollMinutes,
+          perAgent: cfg.perAgent,
           inFlight: (agent, thread) => inFlight.has(inFlightKey(agent, thread)),
           client: `${ID}/${VERSION}`,
           stateFile: join(ctx.stateDir, "beakdrop", `${ID}.json`),
           maxConcurrent: Number.POSITIVE_INFINITY,
           log,
-          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight)
+          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0)
         });
       },
       async stop() {
