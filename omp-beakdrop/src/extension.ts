@@ -3,9 +3,15 @@
 // route_replace on read, so a forked or newly started conversation takes the thread over.
 // It appends the Mailbox rules (prompts/rules.md) to the system prompt of every turn.
 // In an interactive (TUI) main session it also listens on the session's socket, so the wake service can deliver mail
-// straight into the open conversation (direct.ts).
+// straight into the open conversation (direct.ts), and keeps the session's status card (card.ts) for the dispatcher:
+// written at start and after every turn, deleted at shutdown. A thread the dispatcher hands over is claimed on the
+// first read (route_replace), so replies come back here.
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { Activity, CARD_DIR, processStart, removeCard, taskLine, writeCard } from "./card.ts";
 import { mailboxServers } from "./config.ts";
-import { serve } from "./direct.ts";
+import { serve, type Delivery } from "./direct.ts";
 import { RULES } from "./prompts.gen.ts";
 import { mcpTool } from "./route.ts";
 
@@ -15,15 +21,16 @@ interface ToolCallEvent {
 	input: Record<string, unknown>;
 }
 export interface Ctx {
-	sessionManager: { getSessionId(): string };
+	sessionManager: { getSessionId(): string; getCwd?(): string; getEntries?(): unknown[] };
 	agent?: { kind: "main" | "sub" };
 	mode?: string;
+	cwd?: string;
 	isIdle?(): boolean;
 }
 type SessionEvent = "session_start" | "session_switch" | "session_branch" | "session_shutdown";
 export interface Pi {
 	on(event: "tool_call", handler: (event: ToolCallEvent, ctx: Ctx) => Promise<unknown> | unknown): void;
-	on(event: SessionEvent, handler: (event: unknown, ctx: Ctx) => Promise<unknown> | unknown): void;
+	on(event: SessionEvent | "turn_end", handler: (event: unknown, ctx: Ctx) => Promise<unknown> | unknown): void;
 	on(event: "before_agent_start", handler: (event: { systemPrompt: string[] }) => { systemPrompt: string[] }): void;
 	sendUserMessage(text: string, options?: { deliverAs?: "followUp" }): void;
 }
@@ -38,6 +45,7 @@ export function routeInput(
 	ctx: Ctx,
 	servers: string[],
 	wake: boolean,
+	claimed?: Set<string>,
 ): { input: Record<string, unknown> } | undefined {
 	const server = servers.find(s => event.toolName === mcpTool(s, "read") || event.toolName === mcpTool(s, "send"));
 	if (server === undefined) return undefined;
@@ -45,7 +53,7 @@ export function routeInput(
 	// A subagent's session is not a conversation the service can resume: send no route from it.
 	if (ctx.agent?.kind === "sub") return { input };
 	input.route = `omp:${ctx.sessionManager.getSessionId()}`;
-	if (wake && event.toolName === mcpTool(server, "read")) input.route_replace = true;
+	if (event.toolName === mcpTool(server, "read") && (wake || (typeof input.id === "string" && claimed?.delete(input.id)))) input.route_replace = true;
 	return { input };
 }
 
@@ -54,28 +62,89 @@ export function listensForMail(ctx: Ctx, wake: boolean): boolean {
 	return !wake && ctx.mode === "tui" && ctx.agent?.kind !== "sub";
 }
 
+function run(cmd: string, args: string[], cwd?: string): Promise<string | undefined> {
+	const { promise, resolve } = Promise.withResolvers<string | undefined>();
+	execFile(cmd, args, { cwd, timeout: 3000, encoding: "utf8" }, (err, out) => resolve(err ? undefined : out.trim() || undefined));
+	return promise;
+}
+
+/** herdr's name for this terminal (hc may not be on omp's PATH). */
+async function herdrName(id: string): Promise<string | undefined> {
+	for (const hc of ["hc", join(homedir(), ".local", "bin", "hc")]) {
+		const out = await run(hc, ["get", id]);
+		if (!out) continue;
+		try {
+			const name = (JSON.parse(out) as { name?: unknown }).name;
+			return typeof name === "string" && name !== "" ? name : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+interface Entry {
+	type?: string;
+	message?: { role?: string; content?: Array<{ type?: string; text?: string; name?: string; arguments?: Record<string, unknown> }> | string };
+}
+
+/** The first user message and the activity so far, from the session's entries (a resumed session has history). */
+function seed(entries: unknown[], activity: Activity): string {
+	let first = "";
+	for (const e of entries as Entry[]) {
+		const m = e?.type === "message" ? e.message : undefined;
+		if (!m) continue;
+		const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : (m.content ?? []);
+		if (m.role === "user" && !first) first = parts.map(c => c.text ?? "").join("");
+		if (m.role === "assistant") for (const c of parts) if (c.type === "toolCall" && c.name) activity.note(c.name, c.arguments ?? {});
+	}
+	return first;
+}
+
 export default function beakdrop(pi: Pi): void {
 	install(pi);
 }
 
-export function install(pi: Pi, socketDir?: string): void {
+export function install(pi: Pi, socketDir?: string, cardDir = CARD_DIR): void {
 	const servers = mailboxServers();
 	const wake = process.env.BEAKDROP_WAKE === "1";
-	pi.on("tool_call", (event, ctx) => routeInput(event, ctx, servers, wake));
+	const claimed = new Set<string>();
+	pi.on("tool_call", (event, ctx) => {
+		open?.activity.note(event.toolName, event.input);
+		return routeInput(event, ctx, servers, wake, claimed);
+	});
 	pi.on("before_agent_start", (event) => withRules(event.systemPrompt));
 
 	let ctxNow: Ctx | undefined;
-	let open: { sid: string; close: () => void } | undefined;
+	let open: { sid: string; close: () => void; activity: Activity; task: string; started: string; herdr?: { id: string; name?: string } } | undefined;
 	// Idle: start a turn now. Busy: a follow-up runs after the current turn (a queued follow-up alone does not start one).
-	const deliverPrompt = (prompt: string) =>
-		pi.sendUserMessage(prompt, ctxNow?.isIdle?.() === false ? { deliverAs: "followUp" } : undefined);
+	const deliverPrompt = (d: Delivery) => {
+		if (d.dispatched) claimed.add(d.thread);
+		pi.sendUserMessage(d.prompt, ctxNow?.isIdle?.() === false ? { deliverAs: "followUp" } : undefined);
+	};
+	const card = async () => {
+		const o = open;
+		if (!o || !ctxNow) return;
+		const cwd = ctxNow.cwd ?? ctxNow.sessionManager.getCwd?.() ?? process.cwd();
+		if (!o.task) o.task = taskLine(seed(ctxNow.sessionManager.getEntries?.() ?? [], new Activity(cwd)));
+		const [repo, branch] = await Promise.all([run("git", ["rev-parse", "--show-toplevel"], cwd), run("git", ["branch", "--show-current"], cwd)]);
+		if (open !== o) return; // closed meanwhile: its card is gone and must stay gone
+		const { files, dirs, hosts, peers, mail } = o.activity;
+		writeCard(
+			{ session: o.sid, pid: process.pid, started: o.started, ...(o.herdr ? { herdr: o.herdr } : {}), cwd, ...(repo ? { repo } : {}), ...(branch ? { branch } : {}), task: o.task, files, dirs, hosts, peers, mail, updatedAt: new Date().toISOString() },
+			cardDir,
+		);
+	};
 	const follow = async (ctx: Ctx | undefined) => {
 		ctxNow = ctx;
 		const sid = ctx && listensForMail(ctx, wake) ? ctx.sessionManager.getSessionId() : undefined;
 		if (open?.sid === sid) return;
-		open?.close();
-		open = undefined;
-		if (!sid) return;
+		if (open) {
+			open.close();
+			removeCard(open.sid, cardDir);
+			open = undefined;
+		}
+		if (!sid || !ctx) return;
 		let close: () => void;
 		try {
 			close = await serve(sid, deliverPrompt, socketDir);
@@ -84,8 +153,21 @@ export function install(pi: Pi, socketDir?: string): void {
 		}
 		// The session may have changed while listen was pending.
 		if (ctxNow?.sessionManager.getSessionId() !== sid || open) return close();
-		open = { sid, close };
+		const started = processStart(process.pid);
+		if (!started) return void (open = { sid, close, activity: new Activity(""), task: "", started: "" }); // no card without a start time
+		const cwd = ctx.cwd ?? ctx.sessionManager.getCwd?.() ?? process.cwd();
+		const activity = new Activity(cwd);
+		const task = taskLine(seed(ctx.sessionManager.getEntries?.() ?? [], activity));
+		const id = process.env.HC_TERMINAL_ID;
+		open = { sid, close, activity, task, started, ...(id ? { herdr: { id } } : {}) };
+		const o = open;
+		if (id) void herdrName(id).then(name => name && o.herdr && (o.herdr.name = name));
+		await card();
 	};
 	for (const ev of ["session_start", "session_switch", "session_branch"] as const) pi.on(ev, (_e, ctx) => follow(ctx));
+	pi.on("turn_end", (_e, ctx) => {
+		ctxNow = ctx;
+		if (open?.started) return card().catch(() => {});
+	});
 	pi.on("session_shutdown", () => follow(undefined));
 }

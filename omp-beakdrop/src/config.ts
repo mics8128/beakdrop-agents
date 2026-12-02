@@ -16,6 +16,11 @@ export interface Identity {
 	tools: { internal: string[]; external: string[] };
 	/** Minutes between unread-mail checks; overrides Config.pollMinutes. 0 = off. */
 	pollMinutes?: number;
+	/**
+	 * New mail from another agent goes to the open session it concerns (status cards, dispatch.ts) instead of a new
+	 * run. `reply` answers the sender when no open session fits; `model` is the dispatcher's model (default: omp's).
+	 */
+	dispatch?: { reply: string; model?: string };
 }
 
 export interface Config {
@@ -73,8 +78,13 @@ export function loadConfig(file = CONFIG_FILE): Config {
 		if (roots.length === 0) fail(`identities[${i}].roots must not be empty`);
 		const tools = r.tools ?? {};
 		const pollMinutes = poll(r.pollMinutes, `identities[${i}].pollMinutes`);
+		const d = r.dispatch;
+		if (d !== undefined && (typeof d !== "object" || d === null || typeof d.reply !== "string" || d.reply.trim() === "" || (d.model !== undefined && (typeof d.model !== "string" || d.model === "")))) {
+			fail(`identities[${i}].dispatch needs a non-empty reply and an optional model name`);
+		}
 		return {
 			...(pollMinutes === undefined ? {} : { pollMinutes }),
+			...(d === undefined ? {} : { dispatch: { reply: d.reply, ...(d.model === undefined ? {} : { model: d.model }) } }),
 			agent: r.agent,
 			token,
 			mcpServer,

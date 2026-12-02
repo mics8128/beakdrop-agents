@@ -1,10 +1,14 @@
 // Turns a wake event into one `omp -p` run: resume the routed conversation or start a new one, with an explicit policy.
+// With `dispatch` set, mail from another agent first goes to an open session: the routed one, else the one the
+// dispatcher picks from the status cards (dispatch.ts).
 import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import type { Logger, TriggerResult, WakeEvent } from "../../core/src/index.ts";
+import { CARD_DIR, liveCards } from "./card.ts";
 import type { Config, Identity } from "./config.ts";
-import { deliver, SOCKET_DIR } from "./direct.ts";
+import { deliver, SOCKET_DIR, socketPath } from "./direct.ts";
+import { dispatchPrompt, getThread, ownAddress, parseChoice, reply, runDispatcher } from "./dispatch.ts";
 import { MAILBOX_TOOLS, mcpTool, routeSessionId, wakePrompt } from "./route.ts";
 
 /** Session file and its recorded cwd for an omp session id, or undefined when not found. */
@@ -160,7 +164,52 @@ export function runOmp(cfg: Config, p: Plan, signal: AbortSignal, log: Logger): 
 	return promise;
 }
 
-export function makeTrigger(cfg: Config, log: Logger, socketDir = SOCKET_DIR) {
+/**
+ * Mail from another agent of this mailbox, when no open session took it by its route: the dispatcher picks an open
+ * session and this code notifies it; when none fits, a thread this identity has not written in gets the configured
+ * reply. undefined: not handled here (mail from people, a thread this identity is in, no `dispatch` config).
+ */
+async function dispatchMail(
+	cfg: Config,
+	id: Identity,
+	ev: WakeEvent,
+	signal: AbortSignal,
+	log: Logger,
+	self: Map<string, string>,
+	socketDir: string,
+	cardDir: string,
+): Promise<TriggerResult | undefined> {
+	if (!id.dispatch || ev.external) return undefined;
+	let me = self.get(id.agent);
+	if (!me) self.set(id.agent, (me = await ownAddress(cfg, id)));
+	const t = await getThread(cfg, id, ev.thread_id);
+	const m = t.messages.find(x => x.seq === ev.seq) ?? t.messages.at(-1);
+	const domain = me.slice(me.indexOf("@"));
+	if (!m || m.external || m.from === me || !m.from.endsWith(domain)) return undefined;
+	const cards = liveCards(cardDir).filter(c => existsSync(socketPath(c.session, socketDir)));
+	if (cards.length > 0) {
+		const out = await runDispatcher(cfg, id.dispatch.model, dispatchPrompt(m, t.subject, cards), dirname(cfg.stateFile), signal);
+		const choice = parseChoice(out, cards.map(c => c.session));
+		if (!choice) {
+			log.warn("dispatcher gave no valid answer", { id: ev.id, thread: ev.thread_id });
+			return "retry";
+		}
+		log.info("dispatcher chose", { id: ev.id, thread: ev.thread_id, session: choice.session ?? "none", reason: choice.reason, cards: cards.length, tokens: choice.tokens });
+		if (choice.session) {
+			const r = await deliver(choice.session, { type: "dispatch", thread_id: ev.thread_id, from: m.from, subject: t.subject.slice(0, 200) }, 5000, socketDir);
+			if (r === "delivered") return "ok";
+			log.warn("chosen session did not take the mail", { id: ev.id, session: choice.session, result: r });
+			return "retry"; // an unavailable socket is gone now, so the next try sees one card less
+		}
+	}
+	if (t.messages.some(x => x.from === me)) return undefined;
+	await reply(cfg, id, m.id, id.dispatch.reply);
+	log.info("no open session for the mail; replied", { id: ev.id, thread: ev.thread_id, cards: cards.length });
+	return "ok";
+}
+
+export function makeTrigger(cfg: Config, log: Logger, socketDir = SOCKET_DIR, cardDir = CARD_DIR) {
+	const self = new Map<string, string>();
 	return async (ev: WakeEvent, signal: AbortSignal): Promise<TriggerResult> => {
 		const id = cfg.identities.find(i => i.agent === ev.agent);
 		if (!id) {
@@ -182,6 +231,13 @@ export function makeTrigger(cfg: Config, log: Logger, socketDir = SOCKET_DIR) {
 				log.warn("open conversation refused the event", { id: ev.id });
 				return "retry";
 			}
+		}
+		try {
+			const r = await dispatchMail(cfg, id, ev, signal, log, self, socketDir, cardDir);
+			if (r) return r;
+		} catch (err) {
+			log.warn("dispatch failed", { id: ev.id, thread: ev.thread_id, err: String(err) });
+			return "retry";
 		}
 		log.info("waking omp", { id: ev.id, thread: ev.thread_id, resumed: p.resumed, external: ev.external });
 		return runOmp(cfg, p, signal, log);

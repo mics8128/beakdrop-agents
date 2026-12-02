@@ -3,31 +3,38 @@
 //
 // Who can connect: the socket lives in ~/.omp/run/beakdrop, a directory the extension keeps at mode 0700 and refuses
 // to use unless the current user owns it. Connecting needs search permission on that directory, so only this user
-// (and root) can reach it; anyone who can is already able to run omp as this user. The request carries only ids and
-// numbers; the extension turns them into the fixed wake prompt itself, so a client cannot put its own text into the
-// conversation.
+// (and root) can reach it; anyone who can is already able to run omp as this user. A wake request carries only ids
+// and numbers; a dispatch request adds the sender address and the subject, which go into a fixed template on one line.
 import { lstatSync, mkdirSync, chmodSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { noticePrompt } from "./dispatch.ts";
 import { wakePrompt } from "./route.ts";
 
 export const SOCKET_DIR = join(homedir(), ".omp", "run", "beakdrop");
-const MAX_LINE = 1024;
+const MAX_LINE = 4096;
 
 export function socketPath(sessionId: string, dir = SOCKET_DIR): string {
 	return join(dir, `${sessionId}.sock`);
 }
 
-export interface DirectRequest {
-	thread_id: string;
-	seq: number;
-	event_id: number;
-	type: "message.created" | "thread.assigned";
+export type DirectRequest =
+	| { thread_id: string; seq: number; event_id: number; type: "message.created" | "thread.assigned" }
+	/** New mail the dispatcher assigned to this session. */
+	| { type: "dispatch"; thread_id: string; from: string; subject: string };
+
+/** A request turned into the prompt for the conversation; `dispatched` marks a thread this session should take over. */
+export interface Delivery {
+	prompt: string;
+	thread: string;
+	dispatched: boolean;
 }
 
-/** The wake prompt for a request line, or undefined unless it is exactly a valid DirectRequest. */
-export function requestPrompt(line: string): string | undefined {
+const ADDRESS = /^[^\s@]{1,64}@[A-Za-z0-9.-]{1,253}$/;
+
+/** The delivery for a request line, or undefined unless it is exactly a valid DirectRequest. */
+export function requestPrompt(line: string): Delivery | undefined {
 	let r: unknown;
 	try {
 		r = JSON.parse(line);
@@ -37,11 +44,17 @@ export function requestPrompt(line: string): string | undefined {
 	if (typeof r !== "object" || r === null || Array.isArray(r)) return undefined;
 	const o = r as Record<string, unknown>;
 	const keys = Object.keys(o).sort().join(",");
+	if (typeof o.thread_id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(o.thread_id)) return undefined;
+	if (o.type === "dispatch") {
+		if (keys !== "from,subject,thread_id,type" || typeof o.from !== "string" || !ADDRESS.test(o.from) || typeof o.subject !== "string") return undefined;
+		return { prompt: noticePrompt(o.thread_id, o.from, o.subject), thread: o.thread_id, dispatched: true };
+	}
 	if (keys !== "event_id,seq,thread_id,type") return undefined;
-	if (typeof o.thread_id !== "string" || typeof o.seq !== "number" || !Number.isSafeInteger(o.event_id)) return undefined;
+	if (typeof o.seq !== "number" || !Number.isSafeInteger(o.event_id)) return undefined;
 	if (o.type !== "message.created" && o.type !== "thread.assigned") return undefined;
 	// Direct delivery is never used for threads with external mail (the service checks), so external is fixed false.
-	return wakePrompt({ type: o.type, thread_id: o.thread_id, seq: o.seq, external: false });
+	const prompt = wakePrompt({ type: o.type, thread_id: o.thread_id, seq: o.seq, external: false });
+	return prompt ? { prompt, thread: o.thread_id, dispatched: false } : undefined;
 }
 
 /** Creates the socket directory (0700) and checks it is a real directory owned by this user. */
@@ -53,10 +66,10 @@ function ensureDir(dir: string): void {
 }
 
 /**
- * Listens on the session's socket; each valid request is passed to `deliver` as the wake prompt and acknowledged.
+ * Listens on the session's socket; each valid request is passed to `deliver` and acknowledged.
  * Returns a close function that also removes the socket file.
  */
-export async function serve(sessionId: string, deliver: (prompt: string) => void, dir = SOCKET_DIR): Promise<() => void> {
+export async function serve(sessionId: string, deliver: (d: Delivery) => void, dir = SOCKET_DIR): Promise<() => void> {
 	ensureDir(dir);
 	const path = socketPath(sessionId, dir);
 	// A leftover file from a crashed process blocks listen. The id is unique per session and omp forks a session that
@@ -73,11 +86,11 @@ export async function serve(sessionId: string, deliver: (prompt: string) => void
 				if (buf.length > MAX_LINE) sock.destroy();
 				return;
 			}
-			const prompt = buf.length <= MAX_LINE ? requestPrompt(buf.slice(0, nl)) : undefined;
+			const req = buf.length <= MAX_LINE ? requestPrompt(buf.slice(0, nl)) : undefined;
 			let ok = false;
-			if (prompt) {
+			if (req) {
 				try {
-					deliver(prompt);
+					deliver(req);
 					ok = true;
 				} catch {}
 			}
