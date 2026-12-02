@@ -191,6 +191,7 @@ function startWake(options) {
     }
     save();
   }
+  const NO_REPLY_NEEDED = /不需回覆|不用回覆|無需回覆|免回覆|\bFYI\b|no reply (?:needed|required)/i;
   async function threadInfo(agent, thread) {
     try {
       const res = await fetch(`${base}/api/threads/${encodeURIComponent(thread)}`, {
@@ -200,12 +201,14 @@ function startWake(options) {
       if (!res.ok)
         throw new Error(`HTTP ${res.status}`);
       const body = await res.json();
-      const info = { done: !!body.thread.done, assignee: body.thread.assignee ?? "", incoming: 0, sent: 0 };
+      const info = { done: !!body.thread.done, assignee: body.thread.assignee ?? "", incoming: 0, sent: 0, notice: false };
       for (const m of body.messages) {
         if (m.folder === "sent")
           info.sent = Math.max(info.sent, m.seq);
-        else
-          info.incoming = Math.max(info.incoming, m.seq);
+        else if (m.seq > info.incoming) {
+          info.incoming = m.seq;
+          info.notice = !!m.read && NO_REPLY_NEEDED.test(m.body ?? "");
+        }
       }
       return info;
     } catch (e) {
@@ -309,7 +312,7 @@ function startWake(options) {
     const seen = before ? before.incoming : it.event.seq;
     const handled = ids.handled ??= {};
     handled[thread] = Math.max(handled[thread] ?? 0, seen);
-    const acted = !!after && (after.done || after.sent > seen || !!before && after.assignee !== before.assignee);
+    const acted = !!after && (after.done || after.sent > seen || after.notice || !!before && after.assignee !== before.assignee);
     if (acted) {
       if (ids.unanswered)
         delete ids.unanswered[thread];
