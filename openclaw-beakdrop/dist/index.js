@@ -509,7 +509,7 @@ Read the whole thread before acting, then follow the Mailbox rules: reply in thi
 };
 
 // src/index.ts
-var VERSION = "0.6.0";
+var VERSION = "0.7.0";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 function prompt(ev) {
