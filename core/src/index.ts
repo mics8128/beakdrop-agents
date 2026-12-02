@@ -251,13 +251,16 @@ export function startWake(options: WakeOptions): WakeHandle {
 		pump();
 	}
 
-	type ListedThread = { id: string; last_seq: number; unread: number; external: boolean; route?: string };
+	type ListedThread = { id: string; last_seq: number; unread: number; external: boolean; route?: string; my_state?: string };
 
-	/** Scheduled check: inbox threads to wake for become synthesized message.created events (id 0, no cursor). */
+	/**
+	 * Scheduled check: threads to wake for become synthesized message.created events (id 0, no cursor). Only threads
+	 * waiting on this agent (my_state action): mail it is only cc'd on, or that waits on someone else, wakes nobody.
+	 */
 	async function poll(agent: string, token: string) {
 		try {
-			const query = perAgent > 0 ? `undone=1&limit=${TRACKED_LIMIT}` : "unread=1&limit=50";
-			const res = await fetch(`${base}/api/threads?folder=inbox&${query}`, {
+			const query = perAgent > 0 ? `folder=all&state=action&limit=${TRACKED_LIMIT}` : "folder=inbox&unread=1&limit=50";
+			const res = await fetch(`${base}/api/threads?${query}`, {
 				headers: { Authorization: `Bearer ${token}`, "X-Wake-Client": o.client },
 				signal: connAbort.signal,
 			});
@@ -267,6 +270,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 			if (perAgent > 0) return pollTracked(agent, body.threads ?? []);
 			for (const t of body.threads ?? []) {
 				if (!(t.unread > 0) || t.external || typeof t.id !== "string") continue;
+				if (t.my_state !== undefined && t.my_state !== "action") continue;
 				if (state.identities[agent].queue.some((it) => it.event.thread_id === t.id) || o.inFlight?.(agent, t.id)) continue;
 				enqueue(agent, synthesized(agent, t), false);
 			}
@@ -287,7 +291,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 		...(t.route ? { route: t.route } : {}),
 	});
 
-	/** perAgent: wake for undone threads whose newest inbox message is newer than what a finished turn handled. */
+	/** perAgent: wake for threads waiting on this agent whose newest message is newer than what a finished turn handled. */
 	function pollTracked(agent: string, threads: ListedThread[]) {
 		const ids = state.identities[agent];
 		const handled = (ids.handled ??= {});
@@ -310,12 +314,11 @@ export function startWake(options: WakeOptions): WakeHandle {
 		save();
 	}
 
-	/** notice: the newest message received is read and says it needs no reply. */
-	type ThreadInfo = { done: boolean; assignee: string; incoming: number; sent: number; notice: boolean };
-	// shortcut: fixed phrases senders already write, not a server flag; add phrases here if notices still list as unanswered.
-	const NO_REPLY_NEEDED = /不需回覆|不用回覆|無需回覆|免回覆|\bFYI\b|no reply (?:needed|required)/i;
+	/** myState: the server's derived state for this identity (action: it must move next); last: the newest seq. */
+	type ThreadInfo = { done: boolean; assignee: string; last: number; myState?: string };
+	const waitsOnMe = (i: ThreadInfo) => !i.done && (i.myState === undefined || i.myState === "action"); // no myState: a server without it
 
-	/** The thread as this identity sees it: newest seq received and sent. undefined when it cannot be read. */
+	/** The thread as this identity sees it. undefined when it cannot be read. */
 	async function threadInfo(agent: string, thread: string): Promise<ThreadInfo | undefined> {
 		try {
 			const res = await fetch(`${base}/api/threads/${encodeURIComponent(thread)}`, {
@@ -324,18 +327,11 @@ export function startWake(options: WakeOptions): WakeHandle {
 			});
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			const body = (await res.json()) as {
-				thread: { done: boolean; assignee?: string };
-				messages: Array<{ seq: number; folder: string; read?: boolean; body?: string }>;
+				thread: { done: boolean; assignee?: string; my_state?: string };
+				messages: Array<{ seq: number }>;
 			};
-			const info = { done: !!body.thread.done, assignee: body.thread.assignee ?? "", incoming: 0, sent: 0, notice: false };
-			for (const m of body.messages) {
-				if (m.folder === "sent") info.sent = Math.max(info.sent, m.seq);
-				else if (m.seq > info.incoming) {
-					info.incoming = m.seq;
-					info.notice = !!m.read && NO_REPLY_NEEDED.test(m.body ?? "");
-				}
-			}
-			return info;
+			const t = body.thread;
+			return { done: !!t.done, assignee: t.assignee ?? "", last: Math.max(0, ...body.messages.map((m) => m.seq)), myState: t.my_state };
 		} catch (e) {
 			if (!connAbort.signal.aborted) log.warn("thread check failed", { agent, thread, error: String(e) });
 			return undefined;
@@ -389,8 +385,8 @@ export function startWake(options: WakeOptions): WakeHandle {
 			const ev = it.event;
 			const tracked = perAgent > 0 && !ev.external;
 			const before = tracked ? await threadInfo(agent, ev.thread_id) : undefined;
-			// Done, or our reply is newer than every message we received: nothing left to wake for.
-			const settledAlready = !!before && (before.done || (ev.type === "message.created" && before.sent > before.incoming));
+			// Nothing waits on this agent (done, answered, only cc'd, someone else's move): no turn.
+			const settledAlready = !!before && !waitsOnMe(before);
 			let result: TriggerResult = "ok";
 			if (!settledAlready && !runAbort.signal.aborted) {
 				try {
@@ -432,16 +428,16 @@ export function startWake(options: WakeOptions): WakeHandle {
 	}
 
 	/**
-	 * perAgent, after a finished turn: record what it handled. No reply, done or assignment change (and not a notice
-	 * that was read): wake once more after recheckMs (a new message replaces that wake); the second time list the
+	 * perAgent, after a finished turn: record what it handled. Still waiting on the agent (no reply, done or
+	 * assignment change): wake once more after recheckMs (a new message replaces that wake); the second time list the
 	 * thread as unanswered.
 	 */
 	function settle(agent: string, ids: IdentityState, it: QueueItem, before: ThreadInfo | undefined, after: ThreadInfo | undefined) {
 		const thread = it.event.thread_id;
-		const seen = before ? before.incoming : it.event.seq;
+		const seen = before ? before.last : it.event.seq;
 		const handled = (ids.handled ??= {});
 		handled[thread] = Math.max(handled[thread] ?? 0, seen);
-		const acted = !!after && (after.done || after.sent > seen || after.notice || (!!before && after.assignee !== before.assignee));
+		const acted = !!after && (!waitsOnMe(after) || (!!before && after.assignee !== before.assignee));
 		if (acted) {
 			if (ids.unanswered) delete ids.unanswered[thread];
 			ids.queue = ids.queue.filter((x) => x !== it);

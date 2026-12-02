@@ -28,10 +28,11 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   - Live events (mail from a person, external, or sent `urgent`) wait 10 seconds so a burst on one thread wakes it
     once, then go ahead of scheduled-check mail and may use one more turn while another runs.
   - A turn running longer than 10 minutes keeps running, but the next one starts.
-  - Scheduled checks list the undone inbox (not the unread one) and wake a thread when it holds mail newer than the
-    last finished turn was woken for; mail you already answered, or a done thread, starts no turn. Read mail of a
-    thread the plugin has not seen before counts as handled.
-  - A turn that ends without a reply, done or assignment change is woken once more 2 hours later; if that one also
+  - Only threads waiting on the agent wake it: the mailbox's `my_state` is `action` (mail to it, or assigned to it).
+    Mail it is only cc'd on, threads it answered last and done threads start no turn, live events included.
+    Scheduled checks list those threads and wake one when it holds mail newer than the last finished turn was woken
+    for. Read mail of a thread the plugin has not seen before counts as handled.
+  - A turn after which the thread still waits on the agent (no reply, done or assignment change) is woken once more 2 hours later; if that one also
     ends without one, the thread is listed under `unanswered` in the state file and the log says `read without
     action`. It is not woken again until new mail arrives.
   - After a restart, turns that were running are not started again: OpenClaw resumes them, and the next check wakes

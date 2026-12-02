@@ -12,18 +12,24 @@ import { type WakeEvent, type WakeOptions, startWake } from "./index.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
 
-type Msg = { seq: number; folder: "inbox" | "sent"; read?: boolean; body?: string };
+type Msg = { seq: number; folder: "inbox" | "sent"; read?: boolean; cc?: boolean };
 type FakeThread = { done?: boolean; assignee?: string; msgs: Msg[] };
 
-/** A stateful Mailbox: thread list (undone inbox), one thread, and a wake stream the test writes to. */
+/** The server's derived state, reduced to one agent: the last word decides (to it: action; only cc: fyi; its own: waiting). */
+function myState(t: FakeThread) {
+	const last = t.msgs.at(-1);
+	return t.done ? "done" : last?.folder === "sent" ? "waiting" : last?.cc ? "fyi" : "action";
+}
+
+/** A stateful Mailbox: thread list (state=action), one thread, and a wake stream the test writes to. */
 async function mailbox(threads: Record<string, FakeThread>) {
 	let seq = 0;
 	let conn: ServerResponse | undefined;
 	const mb = {
 		polls: 0,
 		/** A message to the agent; returns its seq. */
-		send(id: string) {
-			(threads[id] ??= { msgs: [] }).msgs.push({ seq: ++seq, folder: "inbox" });
+		send(id: string, cc = false) {
+			(threads[id] ??= { msgs: [] }).msgs.push({ seq: ++seq, folder: "inbox", ...(cc ? { cc } : {}) });
 			return seq;
 		},
 		/** The agent replies. */
@@ -35,8 +41,8 @@ async function mailbox(threads: Record<string, FakeThread>) {
 			for (const m of threads[id].msgs) m.read = true;
 		},
 		/** A live event for the newest message of a thread, as the server sends it for urgent mail. */
-		event(id: string) {
-			const s = mb.send(id);
+		event(id: string, cc = false) {
+			const s = mb.send(id, cc);
 			conn?.write(`id: ${s}\nevent: message.created\ndata: ${JSON.stringify({ type: "message.created", agent: "a", thread_id: id, seq: s, external: false })}\n\n`);
 		},
 		connected: () => conn !== undefined,
@@ -44,21 +50,22 @@ async function mailbox(threads: Record<string, FakeThread>) {
 		close: () => {},
 	};
 	const server = createServer((req, res) => {
-		const path = new URL(req.url ?? "", "http://x").pathname;
+		const url = new URL(req.url ?? "", "http://x");
+		const path = url.pathname;
 		const json = (v: unknown) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(v));
 		if (path === "/api/threads") {
 			mb.polls++;
 			const list = Object.entries(threads).flatMap(([id, t]) => {
-				const inbox = t.msgs.filter((m) => m.folder === "inbox");
-				if (t.done || !inbox.length) return [];
-				return [{ id, last_seq: Math.max(...inbox.map((m) => m.seq)), unread: inbox.filter((m) => !m.read).length, external: false }];
+				if (url.searchParams.get("state") !== "action" || myState(t) !== "action") return [];
+				const unread = t.msgs.filter((m) => m.folder === "inbox" && !m.read).length;
+				return [{ id, last_seq: Math.max(...t.msgs.map((m) => m.seq)), unread, external: false, my_state: "action" }];
 			});
 			return json({ threads: list.sort((a, b) => b.last_seq - a.last_seq) }); // newest first, as the server does
 		}
 		if (path.startsWith("/api/threads/")) {
 			const t = threads[path.slice("/api/threads/".length)];
 			if (!t) return res.writeHead(404).end();
-			return json({ thread: { done: !!t.done, assignee: t.assignee }, messages: t.msgs });
+			return json({ thread: { done: !!t.done, assignee: t.assignee, my_state: myState(t) }, messages: t.msgs });
 		}
 		res.writeHead(200, { "Content-Type": "text/event-stream" });
 		res.flushHeaders();
@@ -168,7 +175,7 @@ test("perAgent: live events on one thread wake it once; mail answered by the run
 	await h.stop();
 	mb.close();
 	assert.equal(got.length, 1);
-	assert.equal(readState(file).identities.a.handled.T, 4);
+	assert.equal(readState(file).identities.a.handled.T, 5, "up to its own reply");
 });
 
 test("perAgent: an event for mail older than our reply does not start a turn", async () => {
@@ -220,25 +227,17 @@ test("perAgent: a turn with no reply is woken once more, then listed unanswered 
 	assert.deepEqual(s.queue, []);
 });
 
-test("perAgent: a notice read during the turn counts as handled, an unread one is woken again", async () => {
-	const mb = await mailbox({
-		N: { msgs: [{ seq: 1, folder: "inbox", body: "入帳時對帳即可；不需回覆。" }] },
-		U: { msgs: [{ seq: 2, folder: "inbox", body: "FYI: nothing to do" }] },
-	});
+test("perAgent: mail the agent is only cc'd on wakes it neither live nor on a scheduled check", async () => {
+	const mb = await mailbox({ C: { msgs: [{ seq: 1, folder: "inbox", cc: true }] } });
 	const file = stateFile();
 	const got: string[] = [];
-	const trigger = async (e: WakeEvent) => {
-		got.push(e.thread_id);
-		if (e.thread_id === "N") mb.read("N");
-		return "ok" as const;
-	};
-	const h = startWake(opts(mb.url, file, { pollMinutes: 0.0005, queueTimes: { recheckMs: 60_000 }, trigger }));
-	await until(() => got.length === 2 && readState(file).identities.a.queue.every((it: { running?: boolean }) => !it.running));
+	const h = startWake(opts(mb.url, file, { pollMinutes: 0.0005, trigger: async (e) => (got.push(e.thread_id), "ok") }));
+	await until(() => mb.connected());
+	mb.event("L", true); // urgent, but only cc
+	await until(() => mb.polls >= 3 && readState(file).identities.a.queue.length === 0); // the live one was checked and dropped
 	await h.stop();
 	mb.close();
-	const s = readState(file).identities.a;
-	assert.deepEqual(s.queue.map((it: { event: WakeEvent; recheck?: boolean }) => [it.event.thread_id, it.recheck]), [["U", true]]);
-	assert.equal(s.unanswered, undefined);
+	assert.deepEqual(got, []);
 });
 
 test("perAgent: new mail replaces a pending recheck; a reply clears it", async () => {

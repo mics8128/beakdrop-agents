@@ -65,10 +65,15 @@ model is involved in checking. A failed turn leaves the mail unread, so the next
 unreachable server are logged once per failure streak and the loop continues. External mail is left for a person.
 
 A plugin that runs one turn at a time per identity (openclaw-beakdrop `perAgent`) checks
-`GET /api/threads?folder=inbox&undone=1&limit=200` instead and keeps, per thread, the newest seq a finished turn was
-woken for: it wakes a thread whose `last_seq` is newer. Before and after each turn it reads the thread
-(`GET /api/threads/{id}`): messages in folder `sent` are its own, so a reply newer than every received message, `done`
-or a changed `assignee` counts as handled.
+`GET /api/threads?folder=all&state=action&limit=200` instead (threads waiting on the caller, see below) and keeps, per
+thread, the newest seq a finished turn was woken for: it wakes a thread whose `last_seq` is newer. Before and after each
+turn it reads the thread (`GET /api/threads/{id}`): a thread whose `my_state` is not `action`, or whose `assignee`
+changed during the turn, counts as handled; one that is not `action` before the turn starts none.
+
+`my_state` is derived by the server from what was sent, never set by hand: from the last non-external message M of an
+open thread, `action` for M's `to` (sender excluded) and the assignee (unless the assignee sent M to others), or for
+the thread's starter when M has only `cc`; `waiting` for M's sender; `fyi` for everyone else; `done` once the thread
+is done. `GET /api/threads/{id}` also returns `waiting_on` (addresses) and `waiting_since`.
 
 A person's personal API key (`bdk_…`) works for the REST API and MCP but not for `/api/wake/events` (`403`).
 
