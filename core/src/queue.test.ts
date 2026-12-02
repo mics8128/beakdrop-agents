@@ -12,7 +12,7 @@ import { type WakeEvent, type WakeOptions, startWake } from "./index.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
 
-type Msg = { seq: number; folder: "inbox" | "sent"; read?: boolean };
+type Msg = { seq: number; folder: "inbox" | "sent"; read?: boolean; body?: string };
 type FakeThread = { done?: boolean; assignee?: string; msgs: Msg[] };
 
 /** A stateful Mailbox: thread list (undone inbox), one thread, and a wake stream the test writes to. */
@@ -29,6 +29,10 @@ async function mailbox(threads: Record<string, FakeThread>) {
 		/** The agent replies. */
 		reply(id: string) {
 			threads[id].msgs.push({ seq: ++seq, folder: "sent" });
+		},
+		/** The agent reads a thread (msg read marks it read). */
+		read(id: string) {
+			for (const m of threads[id].msgs) m.read = true;
 		},
 		/** A live event for the newest message of a thread, as the server sends it for urgent mail. */
 		event(id: string) {
@@ -214,6 +218,27 @@ test("perAgent: a turn with no reply is woken once more, then listed unanswered 
 	assert.equal(s.handled.T, seq);
 	assert.equal(s.unanswered.T.seq, seq);
 	assert.deepEqual(s.queue, []);
+});
+
+test("perAgent: a notice read during the turn counts as handled, an unread one is woken again", async () => {
+	const mb = await mailbox({
+		N: { msgs: [{ seq: 1, folder: "inbox", body: "入帳時對帳即可；不需回覆。" }] },
+		U: { msgs: [{ seq: 2, folder: "inbox", body: "FYI: nothing to do" }] },
+	});
+	const file = stateFile();
+	const got: string[] = [];
+	const trigger = async (e: WakeEvent) => {
+		got.push(e.thread_id);
+		if (e.thread_id === "N") mb.read("N");
+		return "ok" as const;
+	};
+	const h = startWake(opts(mb.url, file, { pollMinutes: 0.0005, queueTimes: { recheckMs: 60_000 }, trigger }));
+	await until(() => got.length === 2 && readState(file).identities.a.queue.every((it: { running?: boolean }) => !it.running));
+	await h.stop();
+	mb.close();
+	const s = readState(file).identities.a;
+	assert.deepEqual(s.queue.map((it: { event: WakeEvent; recheck?: boolean }) => [it.event.thread_id, it.recheck]), [["U", true]]);
+	assert.equal(s.unanswered, undefined);
 });
 
 test("perAgent: new mail replaces a pending recheck; a reply clears it", async () => {

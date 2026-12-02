@@ -310,7 +310,10 @@ export function startWake(options: WakeOptions): WakeHandle {
 		save();
 	}
 
-	type ThreadInfo = { done: boolean; assignee: string; incoming: number; sent: number };
+	/** notice: the newest message received is read and says it needs no reply. */
+	type ThreadInfo = { done: boolean; assignee: string; incoming: number; sent: number; notice: boolean };
+	// shortcut: fixed phrases senders already write, not a server flag; add phrases here if notices still list as unanswered.
+	const NO_REPLY_NEEDED = /不需回覆|不用回覆|無需回覆|免回覆|\bFYI\b|no reply (?:needed|required)/i;
 
 	/** The thread as this identity sees it: newest seq received and sent. undefined when it cannot be read. */
 	async function threadInfo(agent: string, thread: string): Promise<ThreadInfo | undefined> {
@@ -320,11 +323,17 @@ export function startWake(options: WakeOptions): WakeHandle {
 				signal: connAbort.signal,
 			});
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
-			const body = (await res.json()) as { thread: { done: boolean; assignee?: string }; messages: Array<{ seq: number; folder: string }> };
-			const info = { done: !!body.thread.done, assignee: body.thread.assignee ?? "", incoming: 0, sent: 0 };
+			const body = (await res.json()) as {
+				thread: { done: boolean; assignee?: string };
+				messages: Array<{ seq: number; folder: string; read?: boolean; body?: string }>;
+			};
+			const info = { done: !!body.thread.done, assignee: body.thread.assignee ?? "", incoming: 0, sent: 0, notice: false };
 			for (const m of body.messages) {
 				if (m.folder === "sent") info.sent = Math.max(info.sent, m.seq);
-				else info.incoming = Math.max(info.incoming, m.seq);
+				else if (m.seq > info.incoming) {
+					info.incoming = m.seq;
+					info.notice = !!m.read && NO_REPLY_NEEDED.test(m.body ?? "");
+				}
 			}
 			return info;
 		} catch (e) {
@@ -423,15 +432,16 @@ export function startWake(options: WakeOptions): WakeHandle {
 	}
 
 	/**
-	 * perAgent, after a finished turn: record what it handled. No reply, done or assignment change: wake once more
-	 * after recheckMs (a new message replaces that wake); the second time list the thread as unanswered.
+	 * perAgent, after a finished turn: record what it handled. No reply, done or assignment change (and not a notice
+	 * that was read): wake once more after recheckMs (a new message replaces that wake); the second time list the
+	 * thread as unanswered.
 	 */
 	function settle(agent: string, ids: IdentityState, it: QueueItem, before: ThreadInfo | undefined, after: ThreadInfo | undefined) {
 		const thread = it.event.thread_id;
 		const seen = before ? before.incoming : it.event.seq;
 		const handled = (ids.handled ??= {});
 		handled[thread] = Math.max(handled[thread] ?? 0, seen);
-		const acted = !!after && (after.done || after.sent > seen || (!!before && after.assignee !== before.assignee));
+		const acted = !!after && (after.done || after.sent > seen || after.notice || (!!before && after.assignee !== before.assignee));
 		if (acted) {
 			if (ids.unanswered) delete ids.unanswered[thread];
 			ids.queue = ids.queue.filter((x) => x !== it);
