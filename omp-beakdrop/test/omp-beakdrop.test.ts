@@ -410,6 +410,17 @@ describe("status cards", () => {
 		expect(liveCards(d).map(c => c.session)).toEqual([SID]);
 		expect(readdirSync(d)).toEqual([`${SID}.json`]); // no temp files left either
 	});
+	test("process start time reads the same whatever the caller's locale and time zone", () => {
+		const keep = { LC_ALL: process.env.LC_ALL, TZ: process.env.TZ };
+		const plain = processStart(process.pid);
+		Object.assign(process.env, { LC_ALL: "zh_TW.UTF-8", TZ: "Asia/Taipei" });
+		try {
+			expect(processStart(process.pid)).toBe(plain);
+		} finally {
+			for (const [k, v] of Object.entries(keep)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+		}
+		expect(plain).toMatch(/^[A-Z][a-z]{2} [A-Z][a-z]{2} /);
+	});
 	test("task line: the brief's title, else the first non-empty line", () => {
 		expect(taskLine('<file name="/tmp/b.md">\n# deploy: ship it\nbody')).toBe("deploy: ship it");
 		expect(taskLine("\nfix the login page\nmore")).toBe("fix the login page");
@@ -420,11 +431,20 @@ describe("status cards", () => {
 		a.note("write", { path: "c.ts" });
 		a.note("bash", { command: "ssh -p 22 user@host1 'cd /srv/x && make'; git -C ~/repo status; hc exec --on m2 ls" });
 		a.note("mcp__msg_send", { to: ["ops@agent.example"], cc: ["dev@agent.example"], subject: "deploy notice" });
-		expect(a.files).toEqual(["/w/c.ts", "/abs/b.md", "/w/src/a.ts"]);
+		expect(a.files).toEqual(["host1:/srv/x", "/w/c.ts", "/abs/b.md", "/w/src/a.ts"]);
 		expect(a.hosts).toEqual(["m2", "host1"]);
 		expect(a.dirs).toEqual(["~/repo", "/srv/x"]);
 		expect(a.peers).toEqual(["dev", "ops"]);
 		expect(a.mail).toEqual(["deploy notice"]);
+	});
+	test("activity from bash: mail sent with the CLI, paths changed on another host, gateway settings", () => {
+		const a = new Activity("/w");
+		a.note("bash", { command: `mcp__msg_send 'body' --to ops@agent.example dev@agent.example --cc=qa@agent.example --subject "Deploy \\"x\\" now" --urgent` });
+		a.note("bash", { command: `ssh box1 'sudo sed -i s/a/b/ /etc/app/conf.yml && cat > /opt/tool/run.sh <<EOF' ; openclaw config set gateway.port 1` });
+		a.note("bash", { command: "ls /etc/hosts" }); // a local command keeps no system paths
+		expect(a.peers).toEqual(["qa", "dev", "ops"]);
+		expect(a.mail).toEqual(['Deploy "x" now']);
+		expect(a.files).toEqual(["box1:openclaw config gateway.port", "box1:/opt/tool/run.sh", "box1:/etc/app/conf.yml"]);
 	});
 });
 
@@ -490,10 +510,13 @@ describe("dispatch", () => {
 	};
 	const trigger = (e: WakeEvent) => makeTrigger(dcfg(), silent, sockDir, cards)(e, new AbortController().signal);
 
-	test("new agent mail goes to the session the dispatcher picks; no reply, no run", async () => {
+	test("new agent mail goes to the session the dispatcher picks, once while unread; no reply, no run", async () => {
 		reset(OPEN);
 		const s = await openSession(OPEN);
-		expect(await trigger(ev())).toBe("ok");
+		const t = makeTrigger(dcfg(), silent, sockDir, cards);
+		expect(await t(ev(), new AbortController().signal)).toBe("ok");
+		writeFileSync(answerFile, "dispatcher must not run again");
+		expect(await t(ev({ id: 0 }), new AbortController().signal)).toBe("ok"); // the scheduled check lists it again
 		s.close();
 		expect(s.got.length).toBe(1);
 		expect(s.got[0]).toContain('ops@agent.example wrote in thread k3q7abc ("Deploy notice")');

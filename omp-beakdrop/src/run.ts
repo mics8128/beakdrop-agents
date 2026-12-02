@@ -176,6 +176,7 @@ async function dispatchMail(
 	signal: AbortSignal,
 	log: Logger,
 	self: Map<string, string>,
+	handedOver: Map<string, { seq: number; session: string }>,
 	socketDir: string,
 	cardDir: string,
 ): Promise<TriggerResult | undefined> {
@@ -187,6 +188,9 @@ async function dispatchMail(
 	const domain = me.slice(me.indexOf("@"));
 	if (!m || m.external || m.from === me || !m.from.endsWith(domain)) return undefined;
 	const cards = liveCards(cardDir).filter(c => existsSync(socketPath(c.session, socketDir)));
+	// The scheduled check lists a thread again while it is unread: a session already told about this message keeps it.
+	const prior = handedOver.get(ev.thread_id);
+	if (prior && prior.seq >= m.seq && cards.some(c => c.session === prior.session)) return "ok";
 	if (cards.length > 0) {
 		const out = await runDispatcher(cfg, id.dispatch.model, dispatchPrompt(m, t.subject, cards), dirname(cfg.stateFile), signal);
 		const choice = parseChoice(out, cards.map(c => c.session));
@@ -197,7 +201,10 @@ async function dispatchMail(
 		log.info("dispatcher chose", { id: ev.id, thread: ev.thread_id, session: choice.session ?? "none", reason: choice.reason, cards: cards.length, tokens: choice.tokens });
 		if (choice.session) {
 			const r = await deliver(choice.session, { type: "dispatch", thread_id: ev.thread_id, from: m.from, subject: t.subject.slice(0, 200) }, 5000, socketDir);
-			if (r === "delivered") return "ok";
+			if (r === "delivered") {
+				handedOver.set(ev.thread_id, { seq: m.seq, session: choice.session });
+				return "ok";
+			}
 			log.warn("chosen session did not take the mail", { id: ev.id, session: choice.session, result: r });
 			return "retry"; // an unavailable socket is gone now, so the next try sees one card less
 		}
@@ -210,6 +217,7 @@ async function dispatchMail(
 
 export function makeTrigger(cfg: Config, log: Logger, socketDir = SOCKET_DIR, cardDir = CARD_DIR) {
 	const self = new Map<string, string>();
+	const handedOver = new Map<string, { seq: number; session: string }>(); // shortcut: grows by one entry per dispatched thread until restart; prune if it ever matters
 	return async (ev: WakeEvent, signal: AbortSignal): Promise<TriggerResult> => {
 		const id = cfg.identities.find(i => i.agent === ev.agent);
 		if (!id) {
@@ -233,7 +241,7 @@ export function makeTrigger(cfg: Config, log: Logger, socketDir = SOCKET_DIR, ca
 			}
 		}
 		try {
-			const r = await dispatchMail(cfg, id, ev, signal, log, self, socketDir, cardDir);
+			const r = await dispatchMail(cfg, id, ev, signal, log, self, handedOver, socketDir, cardDir);
 			if (r) return r;
 		} catch (err) {
 			log.warn("dispatch failed", { id: ev.id, thread: ev.thread_id, err: String(err) });

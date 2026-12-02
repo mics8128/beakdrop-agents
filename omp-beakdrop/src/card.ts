@@ -32,11 +32,12 @@ export interface Card {
 
 const SID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** `ps -o lstart=` for a pid; undefined when no such process. */
+/** `ps -o lstart=` for a pid, in the C locale and UTC so every process prints the same text; undefined when no such process. */
 export function processStart(pid: number): string | undefined {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
 	try {
-		return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+		const env = { ...process.env, LC_ALL: "C", TZ: "UTC" };
+		return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, env, stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
 	} catch {
 		return undefined;
 	}
@@ -113,9 +114,23 @@ export class Activity {
 		}
 		if (tool === "bash" && typeof input.command === "string") {
 			const cmd = input.command;
-			for (const m of cmd.matchAll(/\b(?:ssh|scp|rsync)\s+(?:-\S+\s+(?:\S+\s+)?)*?([A-Za-z0-9][\w.-]*@)?([A-Za-z0-9][\w.-]*)(?=[\s:'"]|$)/g)) push(this.hosts, m[2]!);
-			for (const m of cmd.matchAll(/\bhc\s+(?:exec|file\s+\w+)\s+--on\s+([\w.-]+)/g)) push(this.hosts, m[1]!);
+			const remote: string[] = [];
+			for (const m of cmd.matchAll(/\b(?:ssh|scp|rsync)\s+(?:-\S+\s+(?:\S+\s+)?)*?([A-Za-z0-9][\w.-]*@)?([A-Za-z0-9][\w.-]*)(?=[\s:'"]|$)/g)) remote.push(m[2]!);
+			for (const m of cmd.matchAll(/\bhc\s+(?:exec|file\s+\w+)\s+--on\s+([\w.-]+)/g)) remote.push(m[1]!);
+			for (const h of remote) push(this.hosts, h);
 			for (const m of cmd.matchAll(/\b(?:cd|git\s+-C)\s+([~/][^\s;&|'"\\)]+)/g)) push(this.dirs, m[1]!);
+			const at = remote[0] ? `${remote[0]}:` : "";
+			// Files touched on another host never show up as edit/write calls: keep the system paths its command names.
+			if (at) for (const m of cmd.matchAll(/(?<![\w.~-])\/(?:home|etc|opt|srv|var|usr|root)\/[^\s;&|'"`\\)<>]+/g)) push(this.files, at + m[0]);
+			for (const m of cmd.matchAll(/\bopenclaw\s+config\s+set\s+([\w.[\]-]+)/g)) push(this.files, `${at}openclaw config ${m[1]}`);
+			if (/\bmcp__\w+_send\b/.test(cmd)) {
+				for (const m of cmd.matchAll(/--(?:to|cc)(?:=|\s+)((?:['"]?[^\s'"-][^\s'"]*@[^\s'"]+['"]?\s*)+)/g)) {
+					for (const a of m[1]!.matchAll(/[^\s'",]+@[^\s'",]+/g)) push(this.peers, a[0].replace(/@.*/, ""));
+				}
+				const s = /--subject(?:=|\s+)(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|([^\s'"]+))/.exec(cmd);
+				const subject = (s?.[1] ?? s?.[2]?.replace(/\\(.)/g, "$1") ?? s?.[3] ?? "").trim();
+				if (subject) push(this.mail, subject.slice(0, 120));
+			}
 		}
 		if (/^mcp__\w+_send$/.test(tool)) {
 			for (const k of ["to", "cc"] as const) {
