@@ -12,7 +12,7 @@ import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, start
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.7.0";
+export const VERSION = "0.7.1";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -89,10 +89,17 @@ const THREAD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const ROUTE = /^[A-Za-z0-9:._-]{1,256}$/; // PROTOCOL.md, Routes
 const PREFIX = "openclaw:";
 
-/** The route for a session of an agent, or undefined when the key does not fit the route format or is another agent's. */
+/**
+ * The route for a session of an agent, or undefined when the key does not fit the route format or is another agent's.
+ * The main session and channel chats are never routes: main is where people talk to the agent, so mail turns there
+ * make them wait; channel chats refuse plugin session events ("Session event origin is missing"). Their mail wakes
+ * msg:<thread> instead, also for routes stored before this rule.
+ */
 export function routeFor(agentId: string, sessionKey: string): string | undefined {
 	const route = PREFIX + sessionKey;
-	return ROUTE.test(route) && sessionKey.startsWith(`agent:${agentId}:`) ? route : undefined;
+	if (!ROUTE.test(route) || !sessionKey.startsWith(`agent:${agentId}:`) || sessionKey === `agent:${agentId}:main`) return undefined;
+	// shortcut: channel chats are recognised by a direct/group/channel key segment; revisit if OpenClaw names them otherwise.
+	return sessionKey.split(":").some((s) => s === "direct" || s === "group" || s === "channel") ? undefined : route;
 }
 
 /** The session key in a route of ours for this agent; undefined for anything else (treated as no route). */
@@ -189,10 +196,7 @@ function routed(args: Record<string, unknown>, route: string | undefined): Recor
  */
 export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { params: Record<string, unknown> } | undefined {
 	if (!ctx.agentId || !agents.has(ctx.agentId)) return undefined;
-	// shortcut: channel chats are recognised by a direct/group/channel key segment; OpenClaw refuses plugin session
-	// events there ("Session event origin is missing"), so such mail wakes msg:<thread>. Revisit if OpenClaw allows it.
-	const chat = ctx.sessionKey?.split(":").some((s) => s === "direct" || s === "group" || s === "channel");
-	const route = ctx.sessionKey && !chat ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
+	const route = ctx.sessionKey ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
 	const p = event.params;
 	if (MAILBOX_TOOL.test(event.toolName)) return { params: routed(p, route) };
 	if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {

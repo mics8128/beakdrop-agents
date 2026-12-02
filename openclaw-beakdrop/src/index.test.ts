@@ -44,17 +44,22 @@ test("enqueues into msg:<thread_id> for the event's agent and returns ok once ac
 
 test("a route of this agent wakes that session; a missing one falls back to msg:<thread_id>", async () => {
 	const { api, calls } = fakeApi(async () => ({ ok: true }));
-	assert.equal(await makeTrigger(api, quiet)(ev({ route: "openclaw:agent:ada:main" })), "ok");
-	assert.deepEqual(calls[0].opts, { agentId: "ada", sessionKey: "agent:ada:main" }); // never created
+	assert.equal(await makeTrigger(api, quiet)(ev({ route: "openclaw:agent:ada:ops-a" })), "ok");
+	assert.deepEqual(calls[0].opts, { agentId: "ada", sessionKey: "agent:ada:ops-a" }); // never created
+	// main (where people talk to the agent) and channel chats are never woken by mail, even with a route stored earlier
+	for (const route of ["openclaw:agent:ada:main", "openclaw:agent:ada:telegram:group:-100:topic:7"]) {
+		assert.equal(await makeTrigger(api, quiet)(ev({ route })), "ok");
+		assert.deepEqual(calls.at(-1)?.opts, { agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true }, route);
+	}
 
 	const gone = fakeApi(async (o) =>
 		o.createIfMissing ? { ok: true } : { ok: false, error: "Session event origin is missing; start fresh authorized work instead" },
 	);
-	assert.equal(await makeTrigger(gone.api, quiet)(ev({ route: "openclaw:agent:ada:telegram:group:-100:topic:7" })), "ok");
+	assert.equal(await makeTrigger(gone.api, quiet)(ev({ route: "openclaw:agent:ada:ops-gone" })), "ok");
 	assert.deepEqual(
 		gone.calls.map((c) => c.opts),
 		[
-			{ agentId: "ada", sessionKey: "agent:ada:telegram:group:-100:topic:7" },
+			{ agentId: "ada", sessionKey: "agent:ada:ops-gone" },
 			{ agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true },
 		],
 	);
@@ -79,30 +84,30 @@ test("a route of this agent wakes that session; a missing one falls back to msg:
 	]);
 	// a busy routed session is retried, not moved to another conversation
 	const busy = fakeApi(async () => ({ ok: false, error: "queue full" }));
-	assert.equal(await makeTrigger(busy.api, quiet)(ev({ route: "openclaw:agent:ada:main" })), "retry");
+	assert.equal(await makeTrigger(busy.api, quiet)(ev({ route: "openclaw:agent:ada:ops-a" })), "retry");
 	assert.equal(busy.calls.length, 1);
 });
 
 test("routes of other agents, platforms or shapes are no route", () => {
-	assert.equal(routeSessionKey("openclaw:agent:ada:main", "ada"), "agent:ada:main");
-	for (const r of [undefined, "omp:01a221d8-5774-749d-9ab2-078e77bc4cf7", "openclaw:agent:bob:main", "openclaw:agent:ada:", "openclaw:main", "openclaw:agent:ada:x y"]) {
+	assert.equal(routeSessionKey("openclaw:agent:ada:ops-a", "ada"), "agent:ada:ops-a");
+	for (const r of [undefined, "omp:01a221d8-5774-749d-9ab2-078e77bc4cf7", "openclaw:agent:bob:ops-a", "openclaw:agent:ada:", "openclaw:main", "openclaw:agent:ada:x y", "openclaw:agent:ada:main", "openclaw:agent:ada:telegram:direct:1"]) {
 		assert.equal(routeSessionKey(r, "ada"), undefined, String(r));
 	}
 });
 
 test("before_tool_call attaches the calling session as route to mailbox calls and msg CLI runs", () => {
 	const agents = new Set(["ada"]);
-	const ctx = { agentId: "ada", sessionKey: "agent:ada:main" };
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:ops-a" };
 	assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "openclaw:agent:ada:evil", route_replace: true } }, ctx, agents), {
-		params: { body: "x", route: "openclaw:agent:ada:main" },
+		params: { body: "x", route: "openclaw:agent:ada:ops-a" },
 	});
 	assert.deepEqual(
 		withRoute({ toolName: "dispatch_action", params: { id: "mcp:msg:msg__read", args: { id: "T1" } } }, ctx, agents),
-		{ params: { id: "mcp:msg:msg__read", args: { id: "T1", route: "openclaw:agent:ada:main" } } },
+		{ params: { id: "mcp:msg:msg__read", args: { id: "T1", route: "openclaw:agent:ada:ops-a" } } },
 	);
 	assert.deepEqual(
 		withRoute({ toolName: "exec", params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "x" } } }, ctx, agents),
-		{ params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "openclaw:agent:ada:main" } } },
+		{ params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "openclaw:agent:ada:ops-a" } } },
 	);
 	// a session key that is not a valid route: the model's value is still dropped, nothing is added
 	assert.deepEqual(withRoute({ toolName: "exec", params: { command: "msg pending", env: { BEAKDROP_ROUTE: "x" } } }, { agentId: "ada", sessionKey: "agent:ada:a b" }, agents), {
@@ -118,7 +123,7 @@ test("an identity mapped to another agentId wakes and routes into that agent, no
 	const { api, calls } = fakeApi(async () => ({ ok: true }));
 	const trigger = makeTrigger(api, quiet, (agent) => (agent === "ada-ops" ? "main" : agent));
 	assert.equal(await trigger(ev({ agent: "ada-ops" })), "ok");
-	assert.equal(await trigger(ev({ agent: "ada-ops", route: "openclaw:agent:main:telegram:direct:1" })), "ok");
+	assert.equal(await trigger(ev({ agent: "ada-ops", route: "openclaw:agent:main:ops-a" })), "ok");
 	// a route under the mailbox name is not a session of the mapped agent
 	assert.equal(await trigger(ev({ agent: "ada-ops", route: "openclaw:agent:ada-ops:main" })), "ok");
 	assert.equal(await trigger(ev()), "ok"); // unmapped identity keeps its own name
@@ -126,7 +131,7 @@ test("an identity mapped to another agentId wakes and routes into that agent, no
 		calls.map((c) => c.opts),
 		[
 			{ agentId: "main", sessionKey: "msg:T01abc", createIfMissing: true },
-			{ agentId: "main", sessionKey: "agent:main:telegram:direct:1" },
+			{ agentId: "main", sessionKey: "agent:main:ops-a" },
 			{ agentId: "main", sessionKey: "msg:T01abc", createIfMissing: true },
 			{ agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true },
 		],
@@ -178,9 +183,9 @@ test("the Mailbox rules go only into the system prompt of served agents", () => 
 	assert.equal(rulesFor({}, agents), undefined);
 });
 
-test("a channel chat session gets no route (OpenClaw refuses session events there)", () => {
+test("the main session and channel chats get no route (mail must not queue behind people's messages there)", () => {
 	const agents = new Set(["ada"]);
-	for (const key of ["agent:ada:telegram:default:direct:12345", "agent:ada:telegram:group:-100:topic:7", "agent:ada:slack:channel:C1"]) {
+	for (const key of ["agent:ada:main", "agent:ada:telegram:default:direct:12345", "agent:ada:telegram:group:-100:topic:7", "agent:ada:slack:channel:C1"]) {
 		assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "evil" } }, { agentId: "ada", sessionKey: key }, agents), {
 			params: { body: "x" },
 		});

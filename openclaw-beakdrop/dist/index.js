@@ -509,7 +509,7 @@ Read the whole thread before acting, then follow the Mailbox rules: reply in thi
 };
 
 // src/index.ts
-var VERSION = "0.7.0";
+var VERSION = "0.7.1";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 function prompt(ev) {
@@ -524,7 +524,9 @@ var ROUTE = /^[A-Za-z0-9:._-]{1,256}$/;
 var PREFIX = "openclaw:";
 function routeFor(agentId, sessionKey) {
   const route = PREFIX + sessionKey;
-  return ROUTE.test(route) && sessionKey.startsWith(`agent:${agentId}:`) ? route : undefined;
+  if (!ROUTE.test(route) || !sessionKey.startsWith(`agent:${agentId}:`) || sessionKey === `agent:${agentId}:main`)
+    return;
+  return sessionKey.split(":").some((s) => s === "direct" || s === "group" || s === "channel") ? undefined : route;
 }
 function routeSessionKey(route, agentId) {
   if (!route?.startsWith(PREFIX))
@@ -602,8 +604,7 @@ function routed(args, route) {
 function withRoute(event, ctx, agents) {
   if (!ctx.agentId || !agents.has(ctx.agentId))
     return;
-  const chat = ctx.sessionKey?.split(":").some((s) => s === "direct" || s === "group" || s === "channel");
-  const route = ctx.sessionKey && !chat ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
+  const route = ctx.sessionKey ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
   const p = event.params;
   if (MAILBOX_TOOL.test(event.toolName))
     return { params: routed(p, route) };

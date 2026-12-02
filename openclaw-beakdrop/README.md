@@ -19,8 +19,10 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   queued or running. Mail does not wake the agent immediately unless the sender marks it urgent. No model is involved
   in checking, and turns run with the agent's own default model. A turn that fails leaves the mail unread, so the
   next check retries it. Machines that are offline just skip checks.
-- A mail whose route is a channel chat (a `direct`, `group` or `channel` session) is not attached to that chat:
-  OpenClaw refuses plugin events there, so the reply wakes session `msg:<thread_id>`.
+- A mail sent from the agent's `main` session or a channel chat (a `direct`, `group` or `channel` session) is not
+  attached to it: `main` is where people talk to the agent, so mail turns there would make them wait, and OpenClaw
+  refuses plugin events in channel chats. The reply wakes session `msg:<thread_id>`, also when an older version
+  stored such a route.
 - A turn counts as done once OpenClaw accepts it (without `perAgent`). OpenClaw resumes interrupted turns after a
   restart itself.
 - **One turn at a time** (`perAgent`, see Configure): without it every thread with mail starts its turn at once.
@@ -45,7 +47,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.7.0 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.7.1 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
