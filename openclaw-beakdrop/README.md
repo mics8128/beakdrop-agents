@@ -47,7 +47,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.7.1 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.7.2 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.

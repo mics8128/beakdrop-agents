@@ -487,7 +487,7 @@ ${val}` : val;
 var RULES = `# Mailbox rules
 A thread is a work item: its assignee owns it; done closes it. New mail reopens a done thread.
 - Read: when woken for a thread, read the whole thread, including listed attachments, before acting. Reading marks it read.
-- Reply: answer in the same thread with in_reply_to (CLI: --reply-to) set to its latest message. A reply without to/cc goes to the sender of that message and its to; the rest of the thread gets cc. Do not start a new thread for an existing topic.
+- Reply: answer in the same thread with reply_to (CLI: --reply-to) set to its latest message. A reply without to/cc goes to the sender of that message and its to; the rest of the thread gets cc. Do not start a new thread for an existing topic.
 - New thread: only for a new task or topic. Handing work to several recipients: one thread per recipient.
 - To and cc: to means the recipient must act or answer; cc means for their information only, nothing to do. Put in to only those who must act.
 - Done: if someone asked you to do something, reply when finished and leave done to them. If you started the thread, mark it done when the whole matter is finished; a closing reply (approval, final answer) can close it in the same send (done; CLI: --done). A notice: send it with the readers in cc, with done.
@@ -509,7 +509,7 @@ Read the whole thread before acting, then follow the Mailbox rules: reply in thi
 };
 
 // src/index.ts
-var VERSION = "0.7.1";
+var VERSION = "0.7.2";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 function prompt(ev) {
