@@ -258,8 +258,10 @@ export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySe
 	}
 	if (event.toolName === "exec" && typeof p.command === "string") {
 		const msg = /\bmsg\b/.test(p.command);
-		const human = !!key && (humanUntil.get(key) ?? 0) > Date.now();
-		if (key && !human) humanUntil.delete(key);
+		// A person's own turn (main, channel chat) or a session woken for a human-request thread in the last 30 minutes.
+		const woken = !!key && (humanUntil.get(key) ?? 0) > Date.now();
+		if (key && !woken) humanUntil.delete(key);
+		const human = woken || tag.class === "human";
 		const env = isObject(p.env) ? p.env : {};
 		if (!msg && !human && !("BEAKDROP_PRIORITY" in env)) return undefined;
 		// Whatever the model put there itself is replaced; priority is only ever the plugin's.

@@ -192,7 +192,7 @@ test("the main session and channel chats get no route (mail must not queue behin
 		});
 		assert.deepEqual(
 			withRoute({ toolName: "exec", params: { command: "msg send" } }, { agentId: "ada", sessionKey: key }, agents),
-			{ params: { command: "msg send", env: { BEAKDROP_CLASS: "human", BEAKDROP_ORIGIN: key } } },
+			{ params: { command: "msg send", env: { BEAKDROP_CLASS: "human", BEAKDROP_ORIGIN: key, BEAKDROP_PRIORITY: "human" } } },
 		);
 	}
 	// reads carry no class (an esapp-msg read takes none)
@@ -358,4 +358,8 @@ test("a queued human event marks its session; execs there carry BEAKDROP_PRIORIT
 	human.set("agent:ada:job", Date.now() - 1);
 	assert.equal(withRoute({ toolName: "exec", params: { command: "ls" } }, ctx, agents, human), undefined);
 	assert.equal(human.size, 0);
+	// a person's own turn in a chat session is human too; the same chat's cron run is not
+	const chat = { agentId: "ada", sessionKey: "agent:ada:telegram:default:direct:1" };
+	assert.equal((withRoute({ toolName: "exec", params: { command: "adb" } }, { ...chat, trigger: "user" }, agents, human)?.params.env as Record<string, unknown>).BEAKDROP_PRIORITY, "human");
+	assert.equal(withRoute({ toolName: "exec", params: { command: "adb" } }, { ...chat, trigger: "cron" }, agents, human), undefined);
 });
