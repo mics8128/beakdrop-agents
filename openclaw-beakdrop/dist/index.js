@@ -660,9 +660,10 @@ function withRoute(event, ctx, agents, humanUntil = new Map) {
   }
   if (event.toolName === "exec" && typeof p.command === "string") {
     const msg = /\bmsg\b/.test(p.command);
-    const human = !!key && (humanUntil.get(key) ?? 0) > Date.now();
-    if (key && !human)
+    const woken = !!key && (humanUntil.get(key) ?? 0) > Date.now();
+    if (key && !woken)
       humanUntil.delete(key);
+    const human = woken || tag.class === "human";
     const env = isObject(p.env) ? p.env : {};
     if (!msg && !human && !("BEAKDROP_PRIORITY" in env))
       return;
