@@ -9,7 +9,9 @@ import { dirname } from "node:path";
 /** Wake protocol version this core speaks (sent as X-Wake-Protocol). */
 export const PROTOCOL_VERSION = 1;
 
-export type WakeEventType = "message.created" | "thread.assigned" | "thread.done";
+export type WakeEventType = "message.created" | "thread.assigned" | "thread.done" | "thread.sla_warn" | "thread.sla_late" | "thread.sla_overdue";
+
+const isSla = (t: WakeEventType) => t.startsWith("thread.sla_");
 
 /** One event from GET /api/wake/events; `id` comes from the SSE `id:` line, the rest from `data:`. */
 export interface WakeEvent {
@@ -21,6 +23,13 @@ export interface WakeEvent {
 	message_id?: string;
 	external: boolean;
 	route?: string;
+	/** The thread is a human-request thread (server fast path on); see PROTOCOL.md. */
+	human?: boolean;
+	/** thread.sla_* only, server-generated: minutes open, mailbox names whose move it is, thread subject, origin session key. */
+	minutes?: number;
+	waiting_on?: string[];
+	subject?: string;
+	origin?: string;
 }
 
 /** Shared part of every plugin's configuration. Plugins add their own fields next to these. */
@@ -65,6 +74,11 @@ export interface WakeOptions extends CoreConfig {
 	 * ended with no reply, done or assignment change is woken once more after recheckMs, then listed as unanswered.
 	 */
 	perAgent?: number;
+	/**
+	 * With perAgent > 0: turns at once per identity for events with `human: true`, in their own pool ahead of the rest;
+	 * they neither wait for nor count against perAgent, and skip the urgent delay. 0 or unset: the flag is ignored.
+	 */
+	perAgentHuman?: number;
 	/** Overrides of QUEUE_TIMES (tests shorten them). */
 	queueTimes?: Partial<typeof QUEUE_TIMES>;
 	/** Per identity: at most `max` trigger starts per `windowMs`. Default 20 per 10 minutes. */
@@ -195,6 +209,8 @@ export function startWake(options: WakeOptions): WakeHandle {
 	const base = o.url.replace(/\/+$/, "");
 	const instance = randomUUID();
 	const perAgent = o.perAgent ?? 0;
+	const humanPool = perAgent > 0 ? (o.perAgentHuman ?? 0) : 0;
+	const isHuman = (ev: WakeEvent) => humanPool > 0 && ev.human === true;
 	const times = { ...QUEUE_TIMES, ...o.queueTimes };
 	const tokens = new Map(o.identities.map((i) => [i.agent, i.token]));
 
@@ -238,11 +254,13 @@ export function startWake(options: WakeOptions): WakeHandle {
 		if (ev.type === "thread.done") {
 			ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
 			if (ids.unanswered) delete ids.unanswered[ev.thread_id];
-		} else if (ev.type === "message.created" || ev.type === "thread.assigned") {
-			// Coalesce: one waiting run per thread is enough, the agent rereads the whole thread.
+		} else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type)) {
+			// Coalesce: one waiting run per thread is enough, the agent rereads the whole thread. An SLA event only
+			// replaces one of its own type: it carries facts a mail wake does not and must not swallow one.
 			const urgent = perAgent > 0 && fromStream;
-			const nextAt = Date.now() + (urgent ? times.urgentDelayMs : 0);
-			const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id);
+			const nextAt = Date.now() + (urgent && !isHuman(ev) ? times.urgentDelayMs : 0);
+			const same = (t: WakeEventType) => t === ev.type || (!isSla(t) && !isSla(ev.type));
+			const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id && same(it.event.type));
 			if (!waiting) ids.queue.push({ event: ev, attempts: 0, nextAt, ...(urgent ? { urgent } : {}) });
 			else if (perAgent > 0) Object.assign(waiting, { event: ev, attempts: 0, nextAt: Math.min(waiting.nextAt, nextAt), urgent: urgent || !!waiting.urgent, recheck: false });
 			else Object.assign(waiting, { event: ev, attempts: 0, nextAt });
@@ -251,7 +269,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 		pump();
 	}
 
-	type ListedThread = { id: string; last_seq: number; unread: number; external: boolean; route?: string; my_state?: string };
+	type ListedThread = { id: string; last_seq: number; unread: number; external: boolean; route?: string; my_state?: string; human?: boolean };
 
 	/**
 	 * Scheduled check: threads to wake for become synthesized message.created events (id 0, no cursor). Only threads
@@ -289,6 +307,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 		seq: t.last_seq,
 		external: false,
 		...(t.route ? { route: t.route } : {}),
+		...(t.human ? { human: true } : {}),
 	});
 
 	/** perAgent: wake for threads waiting on this agent whose newest message is newer than what a finished turn handled. */
@@ -358,16 +377,17 @@ export function startWake(options: WakeOptions): WakeHandle {
 		for (const [agent, ids] of Object.entries(state.identities)) {
 			const recent = (starts.get(agent) ?? []).filter((t) => now - t < rate.windowMs);
 			starts.set(agent, recent);
-			// perAgent: live events first; then by time.
-			const order = [...ids.queue].sort((a, b) => Number(!!b.urgent) - Number(!!a.urgent) || a.nextAt - b.nextAt);
+			// perAgent: human events first, then live events; then by time.
+			const order = [...ids.queue].sort((a, b) => Number(isHuman(b.event)) - Number(isHuman(a.event)) || Number(!!b.urgent) - Number(!!a.urgent) || a.nextAt - b.nextAt);
 			for (const it of order) {
 				if (active >= maxConcurrent) return;
 				if (recent.length >= rate.max) break;
 				const key = `${agent}\0${conversation(it.event)}`;
 				if (it.running || it.nextAt > now || busy.has(key)) continue;
 				// A turn past softTimeoutMs keeps running but no longer holds a place.
-				const holding = perAgent > 0 ? ids.queue.filter((x) => x.running && now - (x.startedAt ?? 0) < times.softTimeoutMs).length : 0;
-				if (perAgent > 0 && holding >= perAgent + (it.urgent ? 1 : 0)) continue;
+				const human = isHuman(it.event);
+				const holding = perAgent > 0 ? ids.queue.filter((x) => x.running && isHuman(x.event) === human && now - (x.startedAt ?? 0) < times.softTimeoutMs).length : 0;
+				if (perAgent > 0 && holding >= (human ? humanPool : perAgent + (it.urgent ? 1 : 0))) continue;
 				recent.push(now);
 				run(agent, ids, it, key);
 			}
@@ -383,7 +403,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 		const drop = () => (ids.queue = ids.queue.filter((x) => x !== it));
 		const p = (async () => {
 			const ev = it.event;
-			const tracked = perAgent > 0 && !ev.external;
+			const tracked = perAgent > 0 && !ev.external && !isSla(ev.type);
 			const before = tracked ? await threadInfo(agent, ev.thread_id) : undefined;
 			// Nothing waits on this agent (done, answered, only cc'd, someone else's move): no turn.
 			const settledAlready = !!before && !waitsOnMe(before);

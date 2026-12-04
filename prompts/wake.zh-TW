@@ -1,6 +1,6 @@
 用途：僅供人類複查，非 agent 使用
-同步自：wake.md 的 Last updated 日期 2026-11-29
-翻譯日期：2026-11-29
+同步自：wake.md 的 Last updated 日期 2026-12-04
+翻譯日期：2026-12-04
 
 ## template
 [Mailbox] 信串 {thread_id} 有{what}（seq {seq}{external}）。
@@ -14,3 +14,18 @@
 
 ## external
 ，含外部寄件人
+
+## sla_warn
+[Mailbox] 真人請求：信串 {thread_id}（「{subject}」）已開 {minutes} 分鐘。
+現在就交付，或在信串回覆卡在哪。先讀完整個信串，並遵守信箱規則。
+
+## sla_late
+[Mailbox] 真人請求：信串 {thread_id}（「{subject}」）已開 {minutes} 分鐘，等待 {waiting_on}。
+在對方原本的對話（{origin}）告訴他：正在處理，以及卡在哪。用你的訊息工具發送，然後繼續追蹤這個信串。遵守信箱規則。
+
+## sla_overdue
+[Mailbox] 真人請求：信串 {thread_id}（「{subject}」）已開 {minutes} 分鐘，等待 {waiting_on}。
+現在用 Telegram 私訊你的主人，一則訊息帶上這些事實。你不在這個信串內，也讀不到它。
+
+## origin_unknown
+不明；直白說明，並用對方最近說話的對話

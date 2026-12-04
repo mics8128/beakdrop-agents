@@ -12,7 +12,7 @@ import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, start
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.8.1";
+export const VERSION = "0.9.0";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -67,13 +67,41 @@ interface Config {
 	pollMinutes?: number;
 	/** Mail turns at once per mailbox; 0 or unset: no limit (every thread runs at once). */
 	perAgent?: number;
+	/** With perAgent: human-request turns at once per mailbox, in their own pool; 0 or unset: no separate pool. */
+	perAgentHuman?: number;
 }
 
 /** Key of a thread with a turn handed to OpenClaw that has not settled yet; scheduled checks skip these. */
 export const inFlightKey = (agent: string, thread: string) => `${agent}\0${thread}`;
 
+const SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" } as const;
+const MAILBOX_NAME = /^[A-Za-z0-9._@-]{1,64}$/;
+/** Server fields go into a prompt as data: control characters (newlines included) become spaces, length is capped. */
+const clean = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
+
+/** Channel and target of a session key like agent:<id>:<channel>[:<account>]:<direct|group|channel>:<target>. */
+function whereOf(origin: string): string {
+	const seg = origin.split(":");
+	const i = seg.findIndex((s, n) => n >= 3 && (s === "direct" || s === "group" || s === "channel") && n + 1 < seg.length);
+	return i < 0 ? `session ${origin}` : `channel ${seg[2]}, ${seg[i]} chat, target ${seg.slice(i + 1).join(":")}`;
+}
+
 /** Fixed wording (prompts/wake.md); only ids and numbers are filled in. OpenClaw is never woken for external mail. */
 export function prompt(ev: WakeEvent): string {
+	const sla = SLA_KEYS[ev.type as keyof typeof SLA_KEYS];
+	if (sla) {
+		const origin = typeof ev.origin === "string" && ROUTE.test(ev.origin) ? whereOf(ev.origin) : WAKE.origin_unknown;
+		const waiting = (Array.isArray(ev.waiting_on) ? ev.waiting_on : []).filter((n) => typeof n === "string" && MAILBOX_NAME.test(n)).slice(0, 10);
+		const vars: Record<string, string> = {
+			thread_id: ev.thread_id,
+			subject: clean(ev.subject, 120).replaceAll('"', "'"),
+			minutes: Number.isSafeInteger(ev.minutes) ? String(ev.minutes) : "?",
+			waiting_on: waiting.join(", ") || "unknown",
+			origin,
+		};
+		// One pass: a value containing "{x}" or "$&" is never expanded again.
+		return WAKE[sla].replace(/\{(\w+)\}/g, (m, k) => vars[k] ?? m);
+	}
 	const what = ev.type === "thread.assigned" ? WAKE.assigned : WAKE.new;
 	return WAKE.template
 		.replace("{thread_id}", ev.thread_id)
@@ -90,6 +118,9 @@ export function rulesFor(ctx: ToolCtx, agents: ReadonlySet<string>): { appendSys
 const THREAD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const ROUTE = /^[A-Za-z0-9:._-]{1,256}$/; // PROTOCOL.md, Routes
 const PREFIX = "openclaw:";
+
+/** How long a session counts as handling a human request after its turn was queued (BEAKDROP_PRIORITY). */
+const HUMAN_MS = 30 * 60_000;
 
 /**
  * The route for a session of an agent, or undefined when the key does not fit the route format or is another agent's.
@@ -118,7 +149,7 @@ const GONE = /origin is missing|cron run has ended/i;
 /**
  * `wait`: resolve when the turn has finished ("retry" if it failed) or `signal` aborts, instead of once accepted.
  */
-export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a, inFlight = new Set<string>(), wait = false) {
+export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a, inFlight = new Set<string>(), wait = false, humanUntil = new Map<string, number>()) {
 	return async (ev: WakeEvent, signal?: AbortSignal): Promise<TriggerResult> => {
 		if (ev.external) {
 			log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
@@ -131,6 +162,7 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 		}
 		const agentId = agentIdOf(ev.agent);
 		const enqueue = async (sessionKey: string, routed: boolean): Promise<TriggerResult | "missing"> => {
+			if (ev.human === true) humanUntil.set(sessionKey, Date.now() + HUMAN_MS);
 			try {
 				const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
 					agentId,
@@ -213,7 +245,7 @@ function routed(args: Record<string, unknown>, tag: Tag, send: boolean): Record<
  * BEAKDROP_ORIGIN for the CLI). Whatever the model put there itself is replaced. Only for the agents this plugin
  * serves; other calls are left alone.
  */
-export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { params: Record<string, unknown> } | undefined {
+export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>, humanUntil: Map<string, number> = new Map()): { params: Record<string, unknown> } | undefined {
 	if (!ctx.agentId || !agents.has(ctx.agentId)) return undefined;
 	const key = ctx.sessionKey;
 	const tag: Tag = key
@@ -224,16 +256,24 @@ export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySe
 	if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {
 		return { params: { ...p, args: routed(p.args, tag, p.id.endsWith("send")) } };
 	}
-	if (event.toolName === "exec" && typeof p.command === "string" && /\bmsg\b/.test(p.command)) {
-		const { BEAKDROP_ROUTE: _b, BEAKDROP_CLASS: _c, BEAKDROP_ORIGIN: _o, ...env } = isObject(p.env) ? p.env : {};
+	if (event.toolName === "exec" && typeof p.command === "string") {
+		const msg = /\bmsg\b/.test(p.command);
+		const human = !!key && (humanUntil.get(key) ?? 0) > Date.now();
+		if (key && !human) humanUntil.delete(key);
+		const env = isObject(p.env) ? p.env : {};
+		if (!msg && !human && !("BEAKDROP_PRIORITY" in env)) return undefined;
+		// Whatever the model put there itself is replaced; priority is only ever the plugin's.
+		const { BEAKDROP_PRIORITY: _p, ...rest } = env;
+		const { BEAKDROP_ROUTE: _b, BEAKDROP_CLASS: _c, BEAKDROP_ORIGIN: _o, ...mailEnv } = rest;
 		return {
 			params: {
 				...p,
 				env: {
-					...env,
-					...(tag.route ? { BEAKDROP_ROUTE: tag.route } : {}),
-					...(tag.class ? { BEAKDROP_CLASS: tag.class } : {}),
-					...(tag.origin ? { BEAKDROP_ORIGIN: tag.origin } : {}),
+					...(msg ? mailEnv : rest),
+					...(msg && tag.route ? { BEAKDROP_ROUTE: tag.route } : {}),
+					...(msg && tag.class ? { BEAKDROP_CLASS: tag.class } : {}),
+					...(msg && tag.origin ? { BEAKDROP_ORIGIN: tag.origin } : {}),
+					...(human ? { BEAKDROP_PRIORITY: "human" } : {}),
 				},
 			},
 		};
@@ -260,6 +300,7 @@ export function parseConfig(raw: unknown): Config | string {
 	}
 	if (!validPoll(c.pollMinutes)) return "pollMinutes must be a number >= 0";
 	if (!validPoll(c.perAgent) || !Number.isInteger(c.perAgent ?? 0)) return "perAgent must be a whole number >= 0";
+	if (!validPoll(c.perAgentHuman) || !Number.isInteger(c.perAgentHuman ?? 0)) return "perAgentHuman must be a whole number >= 0";
 	return c as Config;
 }
 
@@ -274,10 +315,11 @@ export default {
 	description: "Wakes an agent when mail arrives in its Beakdrop mailbox.",
 	register(api: PluginApi) {
 		if (api.registrationMode && api.registrationMode !== "full") return;
+		const humanUntil = new Map<string, number>();
 		const parsed = parseConfig(api.pluginConfig);
 		if (typeof parsed !== "string") {
 			const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
-			api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
+			api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents, humanUntil));
 			api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
 		}
 		const inFlight = new Set<string>();
@@ -297,6 +339,7 @@ export default {
 					identities: cfg.identities,
 					pollMinutes: cfg.pollMinutes,
 					perAgent: cfg.perAgent,
+					perAgentHuman: cfg.perAgentHuman,
 					inFlight: (agent, thread) => inFlight.has(inFlightKey(agent, thread)),
 					client: `${ID}/${VERSION}`,
 					// Outside the install dir, which every update replaces.
@@ -304,7 +347,7 @@ export default {
 					// Without perAgent runs end at "accepted"; OpenClaw itself queues turns per session.
 					maxConcurrent: Number.POSITIVE_INFINITY,
 					log,
-					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0),
+					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil),
 				});
 			},
 			async stop() {

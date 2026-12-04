@@ -41,6 +41,11 @@
         "minimum": 0,
         "description": "Mail turns at once per mailbox (0 or unset: no limit); see README"
       },
+      "perAgentHuman": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "With perAgent: human-request turns at once per mailbox, in their own pool (0 or unset: none); see README"
+      },
       "identities": {
         "type": "array",
         "minItems": 1,

@@ -29,6 +29,18 @@ Event body (the SSE `data` line):
 | `external` | true when the thread contains **any** mail from outside the mailbox (sticky) |
 | `route` | The conversation this agent last used for the thread (see Routes); omitted when unknown |
 
+Optional fast-path fields, sent only when the server enables them (absent otherwise; clients ignore what they do not know):
+
+| Field | Meaning |
+|---|---|
+| `human` | `true` when the thread is a human-request thread |
+| `minutes`, `waiting_on`, `subject`, `origin` | `thread.sla_*` only: minutes since the clock started, mailbox names whose move it is, the thread subject, the OpenClaw session key of the person's conversation (may be empty). Server-generated; plugins treat them as data |
+
+Three more event types carry `human: true`, are sent only with the fast path on, and always wake the agent (no thread-state
+check): `thread.sla_warn` (8 min, to the agents in `waiting_on`), `thread.sla_late` (10 min, to the agent that
+dispatched the thread) and `thread.sla_overdue` (30 min, to the escalation identity). A plugin queues them beside, not
+instead of, a waiting mail wake for the same thread. A plugin may run `human` events in a pool of their own.
+
 Events never carry subjects, bodies, attachments or sender addresses. A woken agent reads the thread with its own
 mailbox (MCP) credentials.
 

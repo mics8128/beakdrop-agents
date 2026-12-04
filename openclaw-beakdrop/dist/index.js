@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 var PROTOCOL_VERSION = 1;
+var isSla = (t) => t.startsWith("thread.sla_");
 var RETRY_DELAYS_MS = [60000, 5 * 60000, 15 * 60000];
 var DEFAULT_POLL_MINUTES = 30;
 var QUEUE_TIMES = { urgentDelayMs: 1e4, softTimeoutMs: 10 * 60000, recheckMs: 2 * 3600000 };
@@ -70,6 +71,8 @@ function startWake(options) {
   const base = o.url.replace(/\/+$/, "");
   const instance = randomUUID();
   const perAgent = o.perAgent ?? 0;
+  const humanPool = perAgent > 0 ? o.perAgentHuman ?? 0 : 0;
+  const isHuman = (ev) => humanPool > 0 && ev.human === true;
   const times = { ...QUEUE_TIMES, ...o.queueTimes };
   const tokens = new Map(o.identities.map((i) => [i.agent, i.token]));
   const state = loadState(o.stateFile, log);
@@ -114,10 +117,11 @@ function startWake(options) {
       ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
       if (ids.unanswered)
         delete ids.unanswered[ev.thread_id];
-    } else if (ev.type === "message.created" || ev.type === "thread.assigned") {
+    } else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type)) {
       const urgent = perAgent > 0 && fromStream;
-      const nextAt = Date.now() + (urgent ? times.urgentDelayMs : 0);
-      const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id);
+      const nextAt = Date.now() + (urgent && !isHuman(ev) ? times.urgentDelayMs : 0);
+      const same = (t) => t === ev.type || !isSla(t) && !isSla(ev.type);
+      const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id && same(it.event.type));
       if (!waiting)
         ids.queue.push({ event: ev, attempts: 0, nextAt, ...urgent ? { urgent } : {} });
       else if (perAgent > 0)
@@ -164,7 +168,8 @@ function startWake(options) {
     thread_id: t.id,
     seq: t.last_seq,
     external: false,
-    ...t.route ? { route: t.route } : {}
+    ...t.route ? { route: t.route } : {},
+    ...t.human ? { human: true } : {}
   });
   function pollTracked(agent, threads) {
     const ids = state.identities[agent];
@@ -232,7 +237,7 @@ function startWake(options) {
     for (const [agent, ids] of Object.entries(state.identities)) {
       const recent = (starts.get(agent) ?? []).filter((t) => now - t < rate.windowMs);
       starts.set(agent, recent);
-      const order = [...ids.queue].sort((a, b) => Number(!!b.urgent) - Number(!!a.urgent) || a.nextAt - b.nextAt);
+      const order = [...ids.queue].sort((a, b) => Number(isHuman(b.event)) - Number(isHuman(a.event)) || Number(!!b.urgent) - Number(!!a.urgent) || a.nextAt - b.nextAt);
       for (const it of order) {
         if (active >= maxConcurrent)
           return;
@@ -241,8 +246,9 @@ function startWake(options) {
         const key = `${agent}\x00${conversation(it.event)}`;
         if (it.running || it.nextAt > now || busy.has(key))
           continue;
-        const holding = perAgent > 0 ? ids.queue.filter((x) => x.running && now - (x.startedAt ?? 0) < times.softTimeoutMs).length : 0;
-        if (perAgent > 0 && holding >= perAgent + (it.urgent ? 1 : 0))
+        const human = isHuman(it.event);
+        const holding = perAgent > 0 ? ids.queue.filter((x) => x.running && isHuman(x.event) === human && now - (x.startedAt ?? 0) < times.softTimeoutMs).length : 0;
+        if (perAgent > 0 && holding >= (human ? humanPool : perAgent + (it.urgent ? 1 : 0)))
           continue;
         recent.push(now);
         run(agent, ids, it, key);
@@ -258,7 +264,7 @@ function startWake(options) {
     const drop = () => ids.queue = ids.queue.filter((x) => x !== it);
     const p = (async () => {
       const ev = it.event;
-      const tracked = perAgent > 0 && !ev.external;
+      const tracked = perAgent > 0 && !ev.external && !isSla(ev.type);
       const before = tracked ? await threadInfo(agent, ev.thread_id) : undefined;
       const settledAlready = !!before && !waitsOnMe(before);
       let result = "ok";
@@ -505,14 +511,42 @@ var WAKE = {
 Read the whole thread before acting, then follow the Mailbox rules: reply in this thread; only its sender or assignee marks it done.`,
   new: "a new message",
   assigned: "been assigned to you",
-  external: ", includes external senders"
+  external: ", includes external senders",
+  sla_warn: `[Mailbox] Human request: thread {thread_id} ("{subject}") has been open {minutes} min.
+Deliver now, or reply in the thread with what blocks you. Read the whole thread first and follow the Mailbox rules.`,
+  sla_late: `[Mailbox] Human request: thread {thread_id} ("{subject}") has been open {minutes} min, waiting on {waiting_on}.
+Tell the person, in their original conversation ({origin}), that it is in progress and where it is stuck. Use your message tool for it, then keep following the thread. Follow the Mailbox rules.`,
+  sla_overdue: `[Mailbox] Human request: thread {thread_id} ("{subject}") has been open {minutes} min, waiting on {waiting_on}.
+Message your owner privately on Telegram now, in one message with these facts. You are not on this thread and cannot read it.`,
+  origin_unknown: "not known; say so plainly and use the conversation the person last wrote in"
 };
 
 // src/index.ts
-var VERSION = "0.8.1";
+var VERSION = "0.9.0";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
+var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
+var MAILBOX_NAME = /^[A-Za-z0-9._@-]{1,64}$/;
+var clean = (v, max) => typeof v === "string" ? v.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max) : "";
+function whereOf(origin) {
+  const seg = origin.split(":");
+  const i = seg.findIndex((s, n) => n >= 3 && (s === "direct" || s === "group" || s === "channel") && n + 1 < seg.length);
+  return i < 0 ? `session ${origin}` : `channel ${seg[2]}, ${seg[i]} chat, target ${seg.slice(i + 1).join(":")}`;
+}
 function prompt(ev) {
+  const sla = SLA_KEYS[ev.type];
+  if (sla) {
+    const origin = typeof ev.origin === "string" && ROUTE.test(ev.origin) ? whereOf(ev.origin) : WAKE.origin_unknown;
+    const waiting = (Array.isArray(ev.waiting_on) ? ev.waiting_on : []).filter((n) => typeof n === "string" && MAILBOX_NAME.test(n)).slice(0, 10);
+    const vars = {
+      thread_id: ev.thread_id,
+      subject: clean(ev.subject, 120).replaceAll('"', "'"),
+      minutes: Number.isSafeInteger(ev.minutes) ? String(ev.minutes) : "?",
+      waiting_on: waiting.join(", ") || "unknown",
+      origin
+    };
+    return WAKE[sla].replace(/\{(\w+)\}/g, (m, k) => vars[k] ?? m);
+  }
   const what = ev.type === "thread.assigned" ? WAKE.assigned : WAKE.new;
   return WAKE.template.replace("{thread_id}", ev.thread_id).replace("{what}", what).replace("{seq}", String(ev.seq)).replace("{external}", "");
 }
@@ -522,6 +556,7 @@ function rulesFor(ctx, agents) {
 var THREAD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 var ROUTE = /^[A-Za-z0-9:._-]{1,256}$/;
 var PREFIX = "openclaw:";
+var HUMAN_MS = 30 * 60000;
 function routeFor(agentId, sessionKey) {
   const route = PREFIX + sessionKey;
   if (!ROUTE.test(route) || !sessionKey.startsWith(`agent:${agentId}:`) || sessionKey === `agent:${agentId}:main`)
@@ -535,7 +570,7 @@ function routeSessionKey(route, agentId) {
   return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
 }
 var GONE = /origin is missing|cron run has ended/i;
-function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = false) {
+function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = false, humanUntil = new Map) {
   return async (ev, signal) => {
     if (ev.external) {
       log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
@@ -547,6 +582,8 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
     }
     const agentId = agentIdOf(ev.agent);
     const enqueue = async (sessionKey, routed) => {
+      if (ev.human === true)
+        humanUntil.set(sessionKey, Date.now() + HUMAN_MS);
       try {
         const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
           agentId,
@@ -610,7 +647,7 @@ function routed(args, tag, send) {
   const { route: _r, route_replace: _rr, class: _c, origin: _o, ...rest } = args;
   return { ...rest, ...tag.route ? { route: tag.route } : {}, ...send && tag.class ? { class: tag.class } : {}, ...send && tag.origin ? { origin: tag.origin } : {} };
 }
-function withRoute(event, ctx, agents) {
+function withRoute(event, ctx, agents, humanUntil = new Map) {
   if (!ctx.agentId || !agents.has(ctx.agentId))
     return;
   const key = ctx.sessionKey;
@@ -621,16 +658,25 @@ function withRoute(event, ctx, agents) {
   if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {
     return { params: { ...p, args: routed(p.args, tag, p.id.endsWith("send")) } };
   }
-  if (event.toolName === "exec" && typeof p.command === "string" && /\bmsg\b/.test(p.command)) {
-    const { BEAKDROP_ROUTE: _b, BEAKDROP_CLASS: _c, BEAKDROP_ORIGIN: _o, ...env } = isObject(p.env) ? p.env : {};
+  if (event.toolName === "exec" && typeof p.command === "string") {
+    const msg = /\bmsg\b/.test(p.command);
+    const human = !!key && (humanUntil.get(key) ?? 0) > Date.now();
+    if (key && !human)
+      humanUntil.delete(key);
+    const env = isObject(p.env) ? p.env : {};
+    if (!msg && !human && !("BEAKDROP_PRIORITY" in env))
+      return;
+    const { BEAKDROP_PRIORITY: _p, ...rest } = env;
+    const { BEAKDROP_ROUTE: _b, BEAKDROP_CLASS: _c, BEAKDROP_ORIGIN: _o, ...mailEnv } = rest;
     return {
       params: {
         ...p,
         env: {
-          ...env,
-          ...tag.route ? { BEAKDROP_ROUTE: tag.route } : {},
-          ...tag.class ? { BEAKDROP_CLASS: tag.class } : {},
-          ...tag.origin ? { BEAKDROP_ORIGIN: tag.origin } : {}
+          ...msg ? mailEnv : rest,
+          ...msg && tag.route ? { BEAKDROP_ROUTE: tag.route } : {},
+          ...msg && tag.class ? { BEAKDROP_CLASS: tag.class } : {},
+          ...msg && tag.origin ? { BEAKDROP_ORIGIN: tag.origin } : {},
+          ...human ? { BEAKDROP_PRIORITY: "human" } : {}
         }
       }
     };
@@ -661,6 +707,8 @@ function parseConfig(raw) {
     return "pollMinutes must be a number >= 0";
   if (!validPoll(c.perAgent) || !Number.isInteger(c.perAgent ?? 0))
     return "perAgent must be a whole number >= 0";
+  if (!validPoll(c.perAgentHuman) || !Number.isInteger(c.perAgentHuman ?? 0))
+    return "perAgentHuman must be a whole number >= 0";
   return c;
 }
 var fieldsLogger = (l) => {
@@ -674,10 +722,11 @@ var src_default = {
   register(api) {
     if (api.registrationMode && api.registrationMode !== "full")
       return;
+    const humanUntil = new Map;
     const parsed = parseConfig(api.pluginConfig);
     if (typeof parsed !== "string") {
       const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
-      api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents));
+      api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents, humanUntil));
       api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
     }
     const inFlight = new Set;
@@ -697,12 +746,13 @@ var src_default = {
           identities: cfg.identities,
           pollMinutes: cfg.pollMinutes,
           perAgent: cfg.perAgent,
+          perAgentHuman: cfg.perAgentHuman,
           inFlight: (agent, thread) => inFlight.has(inFlightKey(agent, thread)),
           client: `${ID}/${VERSION}`,
           stateFile: join(ctx.stateDir, "beakdrop", `${ID}.json`),
           maxConcurrent: Number.POSITIVE_INFINITY,
           log,
-          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0)
+          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil)
         });
       },
       async stop() {

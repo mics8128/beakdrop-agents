@@ -41,9 +41,13 @@ async function mailbox(threads: Record<string, FakeThread>) {
 			for (const m of threads[id].msgs) m.read = true;
 		},
 		/** A live event for the newest message of a thread, as the server sends it for urgent mail. */
-		event(id: string, cc = false) {
+		event(id: string, cc = false, human = false) {
 			const s = mb.send(id, cc);
-			conn?.write(`id: ${s}\nevent: message.created\ndata: ${JSON.stringify({ type: "message.created", agent: "a", thread_id: id, seq: s, external: false })}\n\n`);
+			conn?.write(`id: ${s}\nevent: message.created\ndata: ${JSON.stringify({ type: "message.created", agent: "a", thread_id: id, seq: s, external: false, ...(human ? { human: true } : {}) })}\n\n`);
+		},
+		/** A thread.sla_* event; carries no new message. */
+		sla(id: string, type: string, n: number) {
+			conn?.write(`id: ${n}\nevent: ${type}\ndata: ${JSON.stringify({ type, agent: "a", thread_id: id, seq: 1, external: false, human: true, minutes: 10 })}\n\n`);
 		},
 		connected: () => conn !== undefined,
 		url: "",
@@ -289,4 +293,82 @@ test("perAgent: after a restart handled mail is not woken again, read mail is ta
 	mb.close();
 	assert.deepEqual(got, ["T"]);
 	assert.deepEqual(readState(file).identities.a.queue, []);
+});
+
+test("perAgentHuman: human events run in their own pool, ahead of and not blocked by normal turns", async () => {
+	const mb = await mailbox({});
+	mb.send("N1");
+	mb.send("N2");
+	const ag = blockingAgent(mb);
+	const h = startWake(opts(mb.url, stateFile(), { trigger: ag.trigger, perAgentHuman: 2, maxConcurrent: Infinity }));
+	await until(() => ag.started.length === 1 && mb.connected());
+	assert.deepEqual(ag.started, ["N1"]); // perAgent 1: N2 waits
+
+	mb.event("H1", false, true);
+	mb.event("H2", false, true);
+	await until(() => ag.started.length === 3);
+	assert.deepEqual(ag.started.slice(1).sort(), ["H1", "H2"]); // both run beside N1, ahead of N2
+
+	mb.event("H3", false, true); // pool of 2 is full
+	await sleep(150);
+	assert.deepEqual(ag.started.slice(1).sort(), ["H1", "H2"]);
+	ag.done("H1");
+	await until(() => ag.started.includes("H3"));
+	assert.ok(!ag.started.includes("N2")); // human turns never freed a normal place
+
+	ag.done("N1");
+	await until(() => ag.started.includes("N2"));
+	for (const id of ["H2", "H3", "N2"]) ag.done(id);
+	await h.stop();
+	mb.close();
+});
+
+test("perAgentHuman 0: the human flag is ignored", async () => {
+	const mb = await mailbox({});
+	mb.send("N1");
+	const ag = blockingAgent(mb);
+	const h = startWake(opts(mb.url, stateFile(), { trigger: ag.trigger }));
+	await until(() => ag.started.length === 1 && mb.connected());
+	mb.event("H1", false, true); // urgent's extra place, as without the flag
+	await until(() => ag.started.length === 2);
+	mb.event("H2", false, true); // no third place
+	await sleep(150);
+	assert.deepEqual(ag.started, ["N1", "H1"]);
+	ag.done("N1");
+	ag.done("H1");
+	await until(() => ag.started.includes("H2"));
+	ag.done("H2");
+	await h.stop();
+	mb.close();
+});
+
+test("SLA event: a turn even when the thread waits on others; a waiting mail wake is not replaced", async () => {
+	const mb = await mailbox({ T: { msgs: [{ seq: 1, folder: "sent" }] } }); // the agent waits on others: a mail wake would not run
+	const seen: string[] = [];
+	const h = startWake(opts(mb.url, stateFile(), { perAgentHuman: 1, trigger: async (e) => (seen.push(e.type), "ok") }));
+	await until(() => mb.connected());
+	mb.sla("T", "thread.sla_late", 901);
+	await until(() => seen.length === 1);
+	assert.deepEqual(seen, ["thread.sla_late"]);
+	await h.stop();
+	mb.close();
+
+	const mb2 = await mailbox({});
+	const ag = blockingAgent(mb2);
+	const types: string[] = [];
+	const h2 = startWake(opts(mb2.url, stateFile(), { maxConcurrent: Infinity, trigger: async (e, s) => (types.push(e.type), e.thread_id === "T3" ? "ok" : ag.trigger(e, s)) }));
+	await until(() => mb2.connected());
+	mb2.event("B"); // starts and blocks
+	await until(() => types.length === 1);
+	mb2.event("T2"); // urgent: the extra place
+	await until(() => types.length === 2);
+	mb2.event("T3"); // both places taken: waits
+	await sleep(100);
+	mb2.sla("T3", "thread.sla_warn", 902); // must queue beside T3's mail wake, not replace it
+	await sleep(100);
+	ag.done("B");
+	ag.done("T2");
+	await until(() => types.includes("thread.sla_warn") && types.filter((t) => t === "message.created").length === 3);
+	await h2.stop();
+	mb2.close();
 });

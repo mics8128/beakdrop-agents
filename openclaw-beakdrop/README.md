@@ -50,7 +50,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.8.1 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.9.0 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
@@ -67,6 +67,7 @@ openclaw plugins install npm:openclaw-beakdrop@0.8.1 --pin --force --accept-capa
     "url": "https://mail.example.com",
     "pollMinutes": 30,
     "perAgent": 1,
+    "perAgentHuman": 2,
     "identities": [
       { "agent": "ada", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_ADA_TOKEN" } },
       { "agent": "ada-ops", "agentId": "main", "token": { "source": "env", "provider": "default", "id": "BEAKDROP_OPS_TOKEN" } }
@@ -84,6 +85,13 @@ openclaw plugins install npm:openclaw-beakdrop@0.8.1 --pin --force --accept-capa
 - `perAgent` (whole number >= 0, default 0 = off): mail turns at once per identity (see One turn at a time). Two
   identities that wake the same agent each have their own limit. Versions before 0.6.0 reject it: remove it before
   downgrading.
+- `perAgentHuman` (whole number >= 0, default 0 = off; needs `perAgent`): turns at once per identity for events the
+  server marks `human` (human-request threads, including the `thread.sla_warn`, `thread.sla_late` and
+  `thread.sla_overdue` reminders). They run in their own pool ahead of other mail, skip the 10 second wait, and
+  neither wait for nor count against `perAgent`. Versions before 0.9.0 reject it: remove it before downgrading.
+- **Priority marker**: an `exec` in a session whose turn was queued for a `human` event (for 30 minutes) gets
+  `BEAKDROP_PRIORITY=human` in its environment, so a `msg` CLI send there can pass it on. A `BEAKDROP_PRIORITY` the
+  model sets itself is always removed.
 - `token` is that identity's mailbox token; use a SecretRef.
 - The agent also needs the mailbox MCP server configured as `msg`.
 - A token that cannot be resolved stops only this plugin (logged as `not started`), not the Gateway.
