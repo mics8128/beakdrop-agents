@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, parseConfig, prompt, routeSessionKey, rulesFor, withRoute } from "./index.ts";
+import { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, noteAnswer, parseConfig, prompt, routeSessionKey, rulesFor, withRoute } from "./index.ts";
 import { RULES } from "./prompts.gen.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
@@ -362,4 +362,47 @@ test("a queued human event marks its session; execs there carry BEAKDROP_PRIORIT
 	const chat = { agentId: "ada", sessionKey: "agent:ada:telegram:default:direct:1" };
 	assert.equal((withRoute({ toolName: "exec", params: { command: "adb" } }, { ...chat, trigger: "user" }, agents, human)?.params.env as Record<string, unknown>).BEAKDROP_PRIORITY, "human");
 	assert.equal(withRoute({ toolName: "exec", params: { command: "adb" } }, { ...chat, trigger: "cron" }, agents, human), undefined);
+});
+
+test("a report runs in the person's conversation with its delivery route, once per answer", async () => {
+	const missing = (o: Opts) => (o.sessionKey === "agent:ada:telegram:default:direct:42" ? { ok: false, error: "Session event origin is missing; start fresh authorized work instead" } : { ok: true });
+	const { api, calls } = fakeApi(async (o) => missing(o));
+	const answered = new Map<string, number>();
+	const trigger = makeTrigger(api, quiet, undefined, undefined, false, undefined, answered);
+	const report = (origin: string, over: Partial<WakeEvent> = {}) =>
+		ev({ type: "thread.done", human: true, origin, subject: "FedEx", delivered_at: 100, ...over });
+
+	// a private chat kept in main: the origin key is refused, main gets the turn with the chat's route
+	assert.equal(await trigger(report("agent:ada:telegram:default:direct:42")), "ok");
+	assert.deepEqual(calls.map((c) => c.opts), [
+		{ agentId: "ada", sessionKey: "agent:ada:telegram:default:direct:42", deliveryContext: { channel: "telegram", to: "42", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ada", sessionKey: "agent:ada:main", deliveryContext: { channel: "telegram", to: "42", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+	]);
+	assert.match(calls[1].text, /Human request closed: thread T01abc \("FedEx"\).*channel telegram, direct chat, target 42/s);
+
+	// a group (topic) session takes it itself; a group never falls back to main
+	calls.length = 0;
+	assert.equal(await trigger(report("agent:ada:telegram:group:-100:topic:7")), "ok");
+	assert.deepEqual(calls.map((c) => (c.opts as Opts & { deliveryContext: unknown }).deliveryContext), [{ channel: "telegram", to: "-100", threadId: "7" }]);
+
+	// already answered there after the delivery (a message-tool send, any session): no turn
+	calls.length = 0;
+	noteAnswer({ toolName: "message", params: { action: "send", channel: "line-personal", target: "group:C9F" } }, { agentId: "ada", sessionKey: "agent:ada:msg:T01abc" }, answered, 100_500);
+	assert.equal(await trigger(report("agent:ada:line-personal:group:c9f")), "ok");
+	assert.equal(await trigger(report("agent:ada:line-personal:group:c9f", { delivered_at: 101 })), "ok");
+	assert.equal(calls.length, 1, "only the report delivered after the answer runs");
+
+	// another agent's conversation, or no chat in the key: nothing
+	calls.length = 0;
+	assert.equal(await trigger(report("agent:bob:telegram:default:direct:42")), "ok");
+	assert.equal(await trigger(report("agent:ada:cron:nightly")), "ok");
+	assert.equal(calls.length, 0);
+});
+
+test("noteAnswer: a targetless send answers the calling chat; other tools and actions do not count", () => {
+	const answered = new Map<string, number>();
+	noteAnswer({ toolName: "message", params: { message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:line-personal:group:C5" }, answered, 1);
+	noteAnswer({ toolName: "message", params: { action: "react", target: "9" } }, { agentId: "ada" }, answered, 2);
+	noteAnswer({ toolName: "exec", params: { command: "msg send" } }, { agentId: "ada", sessionKey: "agent:ada:line-personal:group:c6" }, answered, 3);
+	assert.deepEqual([...answered], [["c5", 1]]);
 });

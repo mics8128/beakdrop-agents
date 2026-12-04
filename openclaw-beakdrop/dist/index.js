@@ -7,6 +7,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, wr
 import { dirname } from "node:path";
 var PROTOCOL_VERSION = 2;
 var isSla = (t) => t.startsWith("thread.sla_");
+var isReport = (ev) => ev.type === "thread.done" && ev.human === true && typeof ev.origin === "string" && ev.origin !== "";
 var RETRY_DELAYS_MS = [60000, 5 * 60000, 15 * 60000];
 var DEFAULT_POLL_MINUTES = 30;
 var QUEUE_TIMES = { urgentDelayMs: 1e4, softTimeoutMs: 10 * 60000, recheckMs: 2 * 3600000 };
@@ -117,6 +118,8 @@ function startWake(options) {
       ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
       if (ids.unanswered)
         delete ids.unanswered[ev.thread_id];
+      if (isReport(ev))
+        ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
     } else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type)) {
       const urgent = perAgent > 0 && fromStream;
       const nextAt = Date.now() + (urgent && !isHuman(ev) ? times.urgentDelayMs : 0);
@@ -264,7 +267,7 @@ function startWake(options) {
     const drop = () => ids.queue = ids.queue.filter((x) => x !== it);
     const p = (async () => {
       const ev = it.event;
-      const tracked = perAgent > 0 && !ev.external && !isSla(ev.type);
+      const tracked = perAgent > 0 && !ev.external && (ev.type === "message.created" || ev.type === "thread.assigned");
       const before = tracked ? await threadInfo(agent, ev.thread_id) : undefined;
       const settledAlready = !!before && !waitsOnMe(before);
       let result = "ok";
@@ -518,23 +521,37 @@ Deliver now, or reply in the thread with what blocks you. Read the whole thread 
 Tell the person, in their original conversation ({origin}), that it is in progress and where it is stuck. Use your message tool for it, then keep following the thread. Follow the Mailbox rules.`,
   sla_overdue: `[Mailbox] Human request: thread {thread_id} ("{subject}") has been open {minutes} min, waiting on {waiting_on}.
 Message your owner privately on Telegram now, in one message with these facts. You are not on this thread and cannot read it.`,
+  report: `[Mailbox] Human request closed: thread {thread_id} ("{subject}") is done. This turn runs in the conversation the request came from ({origin}); your reply here goes to the person who asked.
+Read the whole thread, then answer them in a few sentences: the result, or what they still need to do. No mail, no done: the thread is already closed.`,
   origin_unknown: "not known; say so plainly and use the conversation the person last wrote in"
 };
 
 // src/index.ts
-var VERSION = "0.9.0";
+var VERSION = "0.9.1";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
 var MAILBOX_NAME = /^[A-Za-z0-9._@-]{1,64}$/;
 var clean = (v, max) => typeof v === "string" ? v.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max) : "";
+function chatOf(origin) {
+  const seg = origin.split(":");
+  const i = seg.findIndex((s, n) => n >= 3 && (s === "direct" || s === "group" || s === "channel") && n + 1 < seg.length);
+  if (i < 0)
+    return;
+  const topic = seg[i + 2] === "topic" ? seg[i + 3] : undefined;
+  return {
+    kind: seg[i],
+    peer: seg[i + 1].toLowerCase(),
+    delivery: { channel: seg[2], to: seg[i + 1], ...i === 4 ? { accountId: seg[3] } : {}, ...topic ? { threadId: topic } : {} }
+  };
+}
 function whereOf(origin) {
   const seg = origin.split(":");
   const i = seg.findIndex((s, n) => n >= 3 && (s === "direct" || s === "group" || s === "channel") && n + 1 < seg.length);
   return i < 0 ? `session ${origin}` : `channel ${seg[2]}, ${seg[i]} chat, target ${seg.slice(i + 1).join(":")}`;
 }
 function prompt(ev) {
-  const sla = SLA_KEYS[ev.type];
+  const sla = SLA_KEYS[ev.type] ?? (isReport(ev) ? "report" : undefined);
   if (sla) {
     const origin = typeof ev.origin === "string" && ROUTE.test(ev.origin) ? whereOf(ev.origin) : WAKE.origin_unknown;
     const waiting = (Array.isArray(ev.waiting_on) ? ev.waiting_on : []).filter((n) => typeof n === "string" && MAILBOX_NAME.test(n)).slice(0, 10);
@@ -570,7 +587,7 @@ function routeSessionKey(route, agentId) {
   return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
 }
 var GONE = /origin is missing|cron run has ended/i;
-function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = false, humanUntil = new Map) {
+function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = false, humanUntil = new Map, answered = new Map) {
   return async (ev, signal) => {
     if (ev.external) {
       log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
@@ -581,14 +598,15 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
       return "ok";
     }
     const agentId = agentIdOf(ev.agent);
-    const enqueue = async (sessionKey, routed) => {
+    const enqueue = async (sessionKey, routed, delivery) => {
       if (ev.human === true)
         humanUntil.set(sessionKey, Date.now() + HUMAN_MS);
       try {
         const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
           agentId,
           sessionKey,
-          ...routed ? {} : { createIfMissing: true }
+          ...routed ? {} : { createIfMissing: true },
+          ...delivery ? { deliveryContext: delivery, contextKey: `beakdrop:report:${ev.thread_id}` } : {}
         });
         const accepted = await r.accepted;
         if (!accepted?.ok) {
@@ -621,6 +639,26 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
         return "retry";
       }
     };
+    if (isReport(ev)) {
+      const origin = ev.origin;
+      const chat = ROUTE.test(origin) && origin.startsWith(`agent:${agentId}:`) ? chatOf(origin) : undefined;
+      if (!chat) {
+        log.info("report: origin is not a conversation of this agent", { agent: ev.agent, thread: ev.thread_id });
+        return "ok";
+      }
+      const delivered = (ev.delivered_at ?? 0) * 1000;
+      if (delivered > 0 && (answered.get(chat.peer) ?? 0) >= delivered) {
+        log.info("report: already answered in the conversation", { agent: ev.agent, thread: ev.thread_id });
+        return "ok";
+      }
+      for (const key of chat.kind === "direct" ? [origin, `agent:${agentId}:main`] : [origin]) {
+        const r = await enqueue(key, true, chat.delivery);
+        if (r !== "missing")
+          return r;
+      }
+      log.warn("report: conversation not found", { agent: ev.agent, thread: ev.thread_id });
+      return "ok";
+    }
     const routed = routeSessionKey(ev.route, agentId);
     if (routed) {
       const r = await enqueue(routed, true);
@@ -684,6 +722,15 @@ function withRoute(event, ctx, agents, humanUntil = new Map) {
   }
   return;
 }
+function noteAnswer(event, ctx, answered, now = Date.now()) {
+  const p = event.params;
+  if (event.toolName !== "message" || (p.action ?? "send") !== "send")
+    return;
+  const target = typeof p.target === "string" && p.target ? p.target : typeof p.to === "string" && p.to ? p.to : undefined;
+  const peer = target ? target.replace(/^(channel|group|user|telegram|line):/i, "").toLowerCase() : ctx.sessionKey && chatOf(ctx.sessionKey)?.peer;
+  if (peer)
+    answered.set(peer, now);
+}
 var validPoll = (v) => v === undefined || typeof v === "number" && Number.isFinite(v) && v >= 0;
 function parseConfig(raw) {
   const c = raw;
@@ -724,10 +771,15 @@ var src_default = {
     if (api.registrationMode && api.registrationMode !== "full")
       return;
     const humanUntil = new Map;
+    const answered = new Map;
     const parsed = parseConfig(api.pluginConfig);
     if (typeof parsed !== "string") {
       const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
-      api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents, humanUntil));
+      api.on("before_tool_call", (event, ctx) => {
+        if (ctx.agentId && agents.has(ctx.agentId))
+          noteAnswer(event, ctx, answered);
+        return withRoute(event, ctx, agents, humanUntil);
+      });
       api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
     }
     const inFlight = new Set;
@@ -753,7 +805,7 @@ var src_default = {
           stateFile: join(ctx.stateDir, "beakdrop", `${ID}.json`),
           maxConcurrent: Number.POSITIVE_INFINITY,
           log,
-          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil)
+          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil, answered)
         });
       },
       async stop() {
@@ -765,10 +817,12 @@ var src_default = {
 };
 export {
   VERSION,
+  chatOf,
   classFor,
   src_default as default,
   inFlightKey,
   makeTrigger,
+  noteAnswer,
   parseConfig,
   prompt,
   routeFor,

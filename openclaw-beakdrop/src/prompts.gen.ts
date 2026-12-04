@@ -21,5 +21,6 @@ export const WAKE = {
 	"sla_warn": "[Mailbox] Human request: thread {thread_id} (\"{subject}\") has been open {minutes} min.\nDeliver now, or reply in the thread with what blocks you. Read the whole thread first and follow the Mailbox rules.",
 	"sla_late": "[Mailbox] Human request: thread {thread_id} (\"{subject}\") has been open {minutes} min, waiting on {waiting_on}.\nTell the person, in their original conversation ({origin}), that it is in progress and where it is stuck. Use your message tool for it, then keep following the thread. Follow the Mailbox rules.",
 	"sla_overdue": "[Mailbox] Human request: thread {thread_id} (\"{subject}\") has been open {minutes} min, waiting on {waiting_on}.\nMessage your owner privately on Telegram now, in one message with these facts. You are not on this thread and cannot read it.",
+	"report": "[Mailbox] Human request closed: thread {thread_id} (\"{subject}\") is done. This turn runs in the conversation the request came from ({origin}); your reply here goes to the person who asked.\nRead the whole thread, then answer them in a few sentences: the result, or what they still need to do. No mail, no done: the thread is already closed.",
 	"origin_unknown": "not known; say so plainly and use the conversation the person last wrote in"
 } as const;

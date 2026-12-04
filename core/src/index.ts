@@ -12,6 +12,8 @@ export const PROTOCOL_VERSION = 2;
 export type WakeEventType = "message.created" | "thread.assigned" | "thread.done" | "thread.sla_warn" | "thread.sla_late" | "thread.sla_overdue";
 
 const isSla = (t: WakeEventType) => t.startsWith("thread.sla_");
+/** A human-request thread's thread.done for the agent that dispatched it: a turn to answer the person (PROTOCOL.md). */
+export const isReport = (ev: WakeEvent) => ev.type === "thread.done" && ev.human === true && typeof ev.origin === "string" && ev.origin !== "";
 
 /** One event from GET /api/wake/events; `id` comes from the SSE `id:` line, the rest from `data:`. */
 export interface WakeEvent {
@@ -25,11 +27,13 @@ export interface WakeEvent {
 	route?: string;
 	/** The thread is a human-request thread (server fast path on); see PROTOCOL.md. */
 	human?: boolean;
-	/** thread.sla_* only, server-generated: minutes open, mailbox names whose move it is, thread subject, origin session key. */
+	/** thread.sla_* and a human thread's thread.done, server-generated: minutes open, mailbox names whose move it is, thread subject, origin session key. */
 	minutes?: number;
 	waiting_on?: string[];
 	subject?: string;
 	origin?: string;
+	/** Human thread's thread.done: unix seconds of the newest message not from the dispatcher (the delivery). */
+	delivered_at?: number;
 }
 
 /** Shared part of every plugin's configuration. Plugins add their own fields next to these. */
@@ -57,8 +61,8 @@ export interface WakeOptions extends CoreConfig {
 	/** Absolute path of the JSON state file; keep it outside the install directory so reinstalls keep it. */
 	stateFile: string;
 	/**
-	 * Starts one agent turn for a message.created or thread.assigned event (thread.done never reaches it; core uses it
-	 * to cancel queued work). Resolve after the turn is handed off or finished (with `perAgent`: finished); `signal`
+	 * Starts one agent turn for a message.created, thread.assigned, thread.sla_* or report (isReport) event (any other
+	 * thread.done never reaches it; core uses it to cancel queued work). Resolve after the turn is handed off or finished (with `perAgent`: finished); `signal`
 	 * aborts on stop(). Runs for the same conversation never overlap: a new event during a run queues one more run after it.
 	 */
 	trigger(event: WakeEvent, signal: AbortSignal): Promise<TriggerResult>;
@@ -254,6 +258,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 		if (ev.type === "thread.done") {
 			ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
 			if (ids.unanswered) delete ids.unanswered[ev.thread_id];
+			if (isReport(ev)) ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
 		} else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type)) {
 			// Coalesce: one waiting run per thread is enough, the agent rereads the whole thread. An SLA event only
 			// replaces one of its own type: it carries facts a mail wake does not and must not swallow one.
@@ -403,7 +408,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 		const drop = () => (ids.queue = ids.queue.filter((x) => x !== it));
 		const p = (async () => {
 			const ev = it.event;
-			const tracked = perAgent > 0 && !ev.external && !isSla(ev.type);
+			const tracked = perAgent > 0 && !ev.external && (ev.type === "message.created" || ev.type === "thread.assigned");
 			const before = tracked ? await threadInfo(agent, ev.thread_id) : undefined;
 			// Nothing waits on this agent (done, answered, only cc'd, someone else's move): no turn.
 			const settledAlready = !!before && !waitsOnMe(before);

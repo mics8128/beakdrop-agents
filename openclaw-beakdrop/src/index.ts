@@ -8,13 +8,20 @@
 // core runs one mail turn per mailbox at a time (live events first, one extra place for them) and waits for it to
 // finish; scheduled checks then wake for mail newer than the last finished turn handled (see core startWake).
 import { join } from "node:path";
-import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, startWake } from "../../core/src/index.ts";
+import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, isReport, startWake } from "../../core/src/index.ts";
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.9.0";
+export const VERSION = "0.9.1";
 const ID = "openclaw-beakdrop";
 
+/** Where OpenClaw sends a session event's reply (a channel route target). */
+export interface DeliveryContext {
+	channel: string;
+	to: string;
+	accountId?: string;
+	threadId?: string;
+}
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
 interface Receipt {
 	accepted: Promise<{ ok: boolean; error?: unknown }>;
@@ -25,7 +32,7 @@ export interface EnqueueApi {
 		system: {
 			enqueueSessionEvent(
 				text: string,
-				opts: { agentId: string; sessionKey: string; createIfMissing?: true },
+				opts: { agentId: string; sessionKey: string; createIfMissing?: true; contextKey?: string; deliveryContext?: DeliveryContext },
 			): Receipt;
 		};
 	};
@@ -79,6 +86,19 @@ const MAILBOX_NAME = /^[A-Za-z0-9._@-]{1,64}$/;
 /** Server fields go into a prompt as data: control characters (newlines included) become spaces, length is capped. */
 const clean = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
 
+/** A person's conversation key, agent:<id>:<channel>[:<account>]:<direct|group|channel>:<peer>[:topic:<n>], split. */
+export function chatOf(origin: string): { kind: string; peer: string; delivery: DeliveryContext } | undefined {
+	const seg = origin.split(":");
+	const i = seg.findIndex((s, n) => n >= 3 && (s === "direct" || s === "group" || s === "channel") && n + 1 < seg.length);
+	if (i < 0) return undefined;
+	const topic = seg[i + 2] === "topic" ? seg[i + 3] : undefined;
+	return {
+		kind: seg[i],
+		peer: seg[i + 1].toLowerCase(),
+		delivery: { channel: seg[2], to: seg[i + 1], ...(i === 4 ? { accountId: seg[3] } : {}), ...(topic ? { threadId: topic } : {}) },
+	};
+}
+
 /** Channel and target of a session key like agent:<id>:<channel>[:<account>]:<direct|group|channel>:<target>. */
 function whereOf(origin: string): string {
 	const seg = origin.split(":");
@@ -88,7 +108,7 @@ function whereOf(origin: string): string {
 
 /** Fixed wording (prompts/wake.md); only ids and numbers are filled in. OpenClaw is never woken for external mail. */
 export function prompt(ev: WakeEvent): string {
-	const sla = SLA_KEYS[ev.type as keyof typeof SLA_KEYS];
+	const sla = SLA_KEYS[ev.type as keyof typeof SLA_KEYS] ?? (isReport(ev) ? "report" : undefined);
 	if (sla) {
 		const origin = typeof ev.origin === "string" && ROUTE.test(ev.origin) ? whereOf(ev.origin) : WAKE.origin_unknown;
 		const waiting = (Array.isArray(ev.waiting_on) ? ev.waiting_on : []).filter((n) => typeof n === "string" && MAILBOX_NAME.test(n)).slice(0, 10);
@@ -148,8 +168,9 @@ const GONE = /origin is missing|cron run has ended/i;
 
 /**
  * `wait`: resolve when the turn has finished ("retry" if it failed) or `signal` aborts, instead of once accepted.
+ * `answered`: when each person's conversation (chatOf peer) last got an answer from the agent (noteAnswer).
  */
-export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a, inFlight = new Set<string>(), wait = false, humanUntil = new Map<string, number>()) {
+export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: string) => string = (a) => a, inFlight = new Set<string>(), wait = false, humanUntil = new Map<string, number>(), answered = new Map<string, number>()) {
 	return async (ev: WakeEvent, signal?: AbortSignal): Promise<TriggerResult> => {
 		if (ev.external) {
 			log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
@@ -161,13 +182,14 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 			return "ok";
 		}
 		const agentId = agentIdOf(ev.agent);
-		const enqueue = async (sessionKey: string, routed: boolean): Promise<TriggerResult | "missing"> => {
+		const enqueue = async (sessionKey: string, routed: boolean, delivery?: DeliveryContext): Promise<TriggerResult | "missing"> => {
 			if (ev.human === true) humanUntil.set(sessionKey, Date.now() + HUMAN_MS);
 			try {
 				const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
 					agentId,
 					sessionKey,
 					...(routed ? {} : { createIfMissing: true as const }),
+					...(delivery ? { deliveryContext: delivery, contextKey: `beakdrop:report:${ev.thread_id}` } : {}),
 				});
 				const accepted = await r.accepted;
 				if (!accepted?.ok) {
@@ -201,6 +223,26 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 				return "retry";
 			}
 		};
+		if (isReport(ev)) {
+			// The person's conversation (FAST-PATH-DESIGN): the origin session, or main for a private chat kept there.
+			const origin = ev.origin as string;
+			const chat = ROUTE.test(origin) && origin.startsWith(`agent:${agentId}:`) ? chatOf(origin) : undefined;
+			if (!chat) {
+				log.info("report: origin is not a conversation of this agent", { agent: ev.agent, thread: ev.thread_id });
+				return "ok";
+			}
+			const delivered = (ev.delivered_at ?? 0) * 1000;
+			if (delivered > 0 && (answered.get(chat.peer) ?? 0) >= delivered) {
+				log.info("report: already answered in the conversation", { agent: ev.agent, thread: ev.thread_id });
+				return "ok";
+			}
+			for (const key of chat.kind === "direct" ? [origin, `agent:${agentId}:main`] : [origin]) {
+				const r = await enqueue(key, true, chat.delivery);
+				if (r !== "missing") return r;
+			}
+			log.warn("report: conversation not found", { agent: ev.agent, thread: ev.thread_id });
+			return "ok";
+		}
 		const routed = routeSessionKey(ev.route, agentId);
 		if (routed) {
 			const r = await enqueue(routed, true);
@@ -283,6 +325,20 @@ export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySe
 	return undefined;
 }
 
+/**
+ * before_tool_call: a message-tool send is an answer to the conversation it targets (none: the calling session's), so a
+ * report for a thread whose result the agent already sent there is skipped. Only sends count: a person's turn in a
+ * group may be about anything else.
+ */
+export function noteAnswer(event: ToolCallEvent, ctx: ToolCtx, answered: Map<string, number>, now = Date.now()): void {
+	const p = event.params;
+	if (event.toolName !== "message" || (p.action ?? "send") !== "send") return;
+	const target = typeof p.target === "string" && p.target ? p.target : typeof p.to === "string" && p.to ? p.to : undefined;
+	// shortcut: target prefixes seen in use (channel:, group:, user:, telegram:, line:); add others when a channel uses them.
+	const peer = target ? target.replace(/^(channel|group|user|telegram|line):/i, "").toLowerCase() : ctx.sessionKey && chatOf(ctx.sessionKey)?.peer;
+	if (peer) answered.set(peer, now);
+}
+
 const validPoll = (v: unknown) => v === undefined || (typeof v === "number" && Number.isFinite(v) && v >= 0);
 
 export function parseConfig(raw: unknown): Config | string {
@@ -318,10 +374,14 @@ export default {
 	register(api: PluginApi) {
 		if (api.registrationMode && api.registrationMode !== "full") return;
 		const humanUntil = new Map<string, number>();
+		const answered = new Map<string, number>(); // shortcut: in memory, a Gateway restart forgets it (at worst one extra report)
 		const parsed = parseConfig(api.pluginConfig);
 		if (typeof parsed !== "string") {
 			const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
-			api.on("before_tool_call", (event, ctx) => withRoute(event, ctx, agents, humanUntil));
+			api.on("before_tool_call", (event, ctx) => {
+				if (ctx.agentId && agents.has(ctx.agentId)) noteAnswer(event, ctx, answered);
+				return withRoute(event, ctx, agents, humanUntil);
+			});
 			api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
 		}
 		const inFlight = new Set<string>();
@@ -349,7 +409,7 @@ export default {
 					// Without perAgent runs end at "accepted"; OpenClaw itself queues turns per session.
 					maxConcurrent: Number.POSITIVE_INFINITY,
 					log,
-					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil),
+					trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil, answered),
 				});
 			},
 			async stop() {

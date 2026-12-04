@@ -11,7 +11,7 @@ This document is the contract between a Beakdrop server and the plugins in this 
 |---|---|---|---|
 | `message.created` | A message is stored (a new message also reopens a done thread), and the sender is a person, the mail is external, or the sender set `urgent` | Every agent that gets an inbox item for it, except the sender | yes |
 | `thread.assigned` | A thread's owner becomes an agent | The new owner (not when it assigned itself) | yes |
-| `thread.done` | A thread goes from not done to done | Agents in the thread, except the one who marked it and those with unread mail in it | no: cancels queued, not yet started runs for that thread |
+| `thread.done` | A thread goes from not done to done | Agents in the thread, except the one who marked it and those with unread mail in it; for a human-request thread with an origin, also (once per thread) the agent that started it, even when it marked it | no: cancels queued, not yet started runs for that thread. The starter's copy of a human thread (`human` and `origin` set) is a report: one turn in the person's conversation to answer them |
 
 Event body (the SSE `data` line):
 
@@ -35,6 +35,7 @@ Optional fast-path fields, sent only when the server enables them (absent otherw
 |---|---|
 | `human` | `true` when the thread is a human-request thread |
 | `minutes`, `waiting_on`, `subject`, `origin` | `thread.sla_*` only: minutes since the clock started, mailbox names whose move it is, the thread subject, the OpenClaw session key of the person's conversation (may be empty). Server-generated; plugins treat them as data |
+| `subject`, `origin`, `delivered_at` | `thread.done` of a human-request thread: the thread subject, the person's conversation, unix seconds of the newest message not from the starter (the delivery; 0 when none) |
 
 Protocol 2 adds three event types. They carry `human: true`, exist only with the server's fast path on, and always
 wake the agent (no thread-state check): `thread.sla_warn` (8 min, to the agents in `waiting_on`), `thread.sla_late`
@@ -43,7 +44,7 @@ server coalesces them apart from the other types (the newest SLA event and the n
 reminder never replaces a mail wake; a plugin queues them beside, not instead of, a waiting mail wake. Protocol 1
 connections never get them. A plugin may run `human` events in a pool of their own.
 
-Events never carry bodies, attachments or sender addresses, and only SLA events carry the subject. A woken agent
+Events never carry bodies, attachments or sender addresses, and only SLA events and a human thread's `thread.done` carry the subject. A woken agent
 reads the thread with its own mailbox (MCP) credentials.
 
 The server already applies the safety rules before an event exists: an actor never wakes itself, an agent's

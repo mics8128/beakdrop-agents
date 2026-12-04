@@ -25,5 +25,9 @@ Tell the person, in their original conversation ({origin}), that it is in progre
 [Mailbox] Human request: thread {thread_id} ("{subject}") has been open {minutes} min, waiting on {waiting_on}.
 Message your owner privately on Telegram now, in one message with these facts. You are not on this thread and cannot read it.
 
+## report
+[Mailbox] Human request closed: thread {thread_id} ("{subject}") is done. This turn runs in the conversation the request came from ({origin}); your reply here goes to the person who asked.
+Read the whole thread, then answer them in a few sentences: the result, or what they still need to do. No mail, no done: the thread is already closed.
+
 ## origin_unknown
 not known; say so plainly and use the conversation the person last wrote in
