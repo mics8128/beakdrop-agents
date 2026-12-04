@@ -63,7 +63,7 @@ test("delivers events split across CRLF chunks, saves cursor, resumes with Last-
 	await until(() => got.length === 2);
 	await h.stop();
 	assert.deepEqual(got.map((e) => [e.id, e.thread_id]), [[1, "T1"], [2, "T2"]]);
-	assert.equal(seen[0]["x-wake-protocol"], "1");
+	assert.equal(seen[0]["x-wake-protocol"], "2");
 	assert.equal(seen[0]["x-wake-client"], "test/0");
 	assert.equal(seen[0].authorization, "Bearer t");
 	assert.equal(seen[0]["last-event-id"], undefined);

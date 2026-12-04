@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
-var PROTOCOL_VERSION = 1;
+var PROTOCOL_VERSION = 2;
 var isSla = (t) => t.startsWith("thread.sla_");
 var RETRY_DELAYS_MS = [60000, 5 * 60000, 15 * 60000];
 var DEFAULT_POLL_MINUTES = 30;

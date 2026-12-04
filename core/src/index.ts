@@ -7,7 +7,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, wr
 import { dirname } from "node:path";
 
 /** Wake protocol version this core speaks (sent as X-Wake-Protocol). */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export type WakeEventType = "message.created" | "thread.assigned" | "thread.done" | "thread.sla_warn" | "thread.sla_late" | "thread.sla_overdue";
 

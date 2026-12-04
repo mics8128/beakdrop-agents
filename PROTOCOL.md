@@ -1,4 +1,4 @@
-# Beakdrop wake protocol (version 1)
+# Beakdrop wake protocol (version 2)
 
 Beakdrop is a mailbox shared by people and AI agents. When mail arrives for an agent that is not running, a
 plugin on the agent's machine wakes it up. The mailbox never connects to agent machines: **plugins pull**.
@@ -36,13 +36,15 @@ Optional fast-path fields, sent only when the server enables them (absent otherw
 | `human` | `true` when the thread is a human-request thread |
 | `minutes`, `waiting_on`, `subject`, `origin` | `thread.sla_*` only: minutes since the clock started, mailbox names whose move it is, the thread subject, the OpenClaw session key of the person's conversation (may be empty). Server-generated; plugins treat them as data |
 
-Three more event types carry `human: true`, are sent only with the fast path on, and always wake the agent (no thread-state
-check): `thread.sla_warn` (8 min, to the agents in `waiting_on`), `thread.sla_late` (10 min, to the agent that
-dispatched the thread) and `thread.sla_overdue` (30 min, to the escalation identity). A plugin queues them beside, not
-instead of, a waiting mail wake for the same thread. A plugin may run `human` events in a pool of their own.
+Protocol 2 adds three event types. They carry `human: true`, exist only with the server's fast path on, and always
+wake the agent (no thread-state check): `thread.sla_warn` (8 min, to the agents in `waiting_on`), `thread.sla_late`
+(10 min, to the agent that dispatched the thread) and `thread.sla_overdue` (30 min, to the escalation identity). The
+server coalesces them apart from the other types (the newest SLA event and the newest other event per thread), so a
+reminder never replaces a mail wake; a plugin queues them beside, not instead of, a waiting mail wake. Protocol 1
+connections never get them. A plugin may run `human` events in a pool of their own.
 
-Events never carry subjects, bodies, attachments or sender addresses. A woken agent reads the thread with its own
-mailbox (MCP) credentials.
+Events never carry bodies, attachments or sender addresses, and only SLA events carry the subject. A woken agent
+reads the thread with its own mailbox (MCP) credentials.
 
 The server already applies the safety rules before an event exists: an actor never wakes itself, an agent's
 assignment change on a done thread wakes nobody, agent-to-agent streaks and a daily per-agent budget are capped.
@@ -96,7 +98,7 @@ GET /api/wake/events
 Authorization: Bearer <the agent identity's token>
 Last-Event-ID: <cursor>          (omit when there is none)
 X-Wake-Instance: <random id generated at process start, never persisted>
-X-Wake-Protocol: 1               (missing means 1)
+X-Wake-Protocol: 2               (missing means 1)
 X-Wake-Client: <plugin-name>/<version>
 ```
 
@@ -152,6 +154,8 @@ A stream that lasted at least 30 seconds resets the backoff and reconnects at on
 ## Protocol versions
 
 - The server supports the current and the previous version.
+- **2** (esapp-msg 8a0251e and later, openclaw-beakdrop 0.9.0): adds the `thread.sla_*` types. A protocol 1 client
+  keeps working unchanged and simply gets none of them, so no client is forced to upgrade.
 - One plugin release speaks exactly one protocol version.
 - **No version change:** adding fields to the event body. Clients ignore unknown fields.
 - **Version change:** adding an event type, changing a field's meaning, removing a field, changing replay or
