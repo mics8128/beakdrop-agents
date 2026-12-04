@@ -12,7 +12,7 @@ import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, start
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.7.2";
+export const VERSION = "0.8.0";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -182,29 +182,57 @@ const MAILBOX_TOOL = /^msg__(send|read)$/;
 const DISPATCHED = /^mcp:msg:msg__(send|read)$/;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Mailbox arguments with the model's route fields replaced by this session's route (or removed when it has none). */
-function routed(args: Record<string, unknown>, route: string | undefined): Record<string, unknown> {
-	const { route: _r, route_replace: _rr, ...rest } = args;
-	return route ? { ...rest, route } : rest;
+/**
+ * Fast path phase 0 (ollie-design FAST-PATH-DESIGN): mail sent from a person's conversation is "human", the rest
+ * "normal". A person's conversation is the main session (private chats) or a channel chat, except LINE OpenChat rooms
+ * (group ids starting with m): those are public, and their agents are not ours anyway.
+ */
+export function classFor(agentId: string, sessionKey: string): "human" | "normal" {
+	if (sessionKey === `agent:${agentId}:main`) return "human";
+	const seg = sessionKey.split(":");
+	const openChat = seg.some((s) => s.startsWith("line")) && seg.some((s, i) => s === "group" && seg[i + 1]?.startsWith("m"));
+	return !openChat && seg.some((s) => s === "direct" || s === "group" || s === "channel") ? "human" : "normal";
+}
+
+type Tag = { route?: string; class?: "human" | "normal"; origin?: string };
+
+/** Mailbox arguments with the model's route, class and origin replaced by this session's (or removed when it has none). */
+function routed(args: Record<string, unknown>, tag: Tag, send: boolean): Record<string, unknown> {
+	const { route: _r, route_replace: _rr, class: _c, origin: _o, ...rest } = args;
+	return { ...rest, ...(tag.route ? { route: tag.route } : {}), ...(send && tag.class ? { class: tag.class } : {}), ...(send && tag.origin ? { origin: tag.origin } : {}) };
 }
 
 /**
  * before_tool_call: attaches the calling session as the route to mailbox send and read, so replies wake the
  * conversation that sent the mail. MCP calls (direct or through dispatch_action) get a `route` argument; an exec of
- * the msg CLI gets BEAKDROP_ROUTE in its environment. Whatever the model put there itself is replaced. Only for the
- * agents this plugin serves; other calls are left alone.
+ * the msg CLI gets BEAKDROP_ROUTE in its environment. Sends also get the session's class and origin (BEAKDROP_CLASS,
+ * BEAKDROP_ORIGIN for the CLI). Whatever the model put there itself is replaced. Only for the agents this plugin
+ * serves; other calls are left alone.
  */
 export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { params: Record<string, unknown> } | undefined {
 	if (!ctx.agentId || !agents.has(ctx.agentId)) return undefined;
-	const route = ctx.sessionKey ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
+	const key = ctx.sessionKey;
+	const tag: Tag = key
+		? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key), origin: ROUTE.test(key) ? key : undefined }
+		: {};
 	const p = event.params;
-	if (MAILBOX_TOOL.test(event.toolName)) return { params: routed(p, route) };
+	if (MAILBOX_TOOL.test(event.toolName)) return { params: routed(p, tag, event.toolName === "msg__send") };
 	if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {
-		return { params: { ...p, args: routed(p.args, route) } };
+		return { params: { ...p, args: routed(p.args, tag, p.id.endsWith("send")) } };
 	}
 	if (event.toolName === "exec" && typeof p.command === "string" && /\bmsg\b/.test(p.command)) {
-		const { BEAKDROP_ROUTE: _b, ...env } = isObject(p.env) ? p.env : {};
-		return { params: { ...p, env: route ? { ...env, BEAKDROP_ROUTE: route } : env } };
+		const { BEAKDROP_ROUTE: _b, BEAKDROP_CLASS: _c, BEAKDROP_ORIGIN: _o, ...env } = isObject(p.env) ? p.env : {};
+		return {
+			params: {
+				...p,
+				env: {
+					...env,
+					...(tag.route ? { BEAKDROP_ROUTE: tag.route } : {}),
+					...(tag.class ? { BEAKDROP_CLASS: tag.class } : {}),
+					...(tag.origin ? { BEAKDROP_ORIGIN: tag.origin } : {}),
+				},
+			},
+		};
 	}
 	return undefined;
 }

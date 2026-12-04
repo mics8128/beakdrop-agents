@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import { type EnqueueApi, VERSION, inFlightKey, makeTrigger, parseConfig, routeSessionKey, rulesFor, withRoute } from "./index.ts";
+import { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, parseConfig, routeSessionKey, rulesFor, withRoute } from "./index.ts";
 import { RULES } from "./prompts.gen.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
@@ -98,8 +98,9 @@ test("routes of other agents, platforms or shapes are no route", () => {
 test("before_tool_call attaches the calling session as route to mailbox calls and msg CLI runs", () => {
 	const agents = new Set(["ada"]);
 	const ctx = { agentId: "ada", sessionKey: "agent:ada:ops-a" };
-	assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "openclaw:agent:ada:evil", route_replace: true } }, ctx, agents), {
-		params: { body: "x", route: "openclaw:agent:ada:ops-a" },
+	// the model's route and class are replaced by the session's
+	assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "openclaw:agent:ada:evil", route_replace: true, class: "human", origin: "agent:ada:main" } }, ctx, agents), {
+		params: { body: "x", route: "openclaw:agent:ada:ops-a", class: "normal", origin: "agent:ada:ops-a" },
 	});
 	assert.deepEqual(
 		withRoute({ toolName: "dispatch_action", params: { id: "mcp:msg:msg__read", args: { id: "T1" } } }, ctx, agents),
@@ -107,11 +108,11 @@ test("before_tool_call attaches the calling session as route to mailbox calls an
 	);
 	assert.deepEqual(
 		withRoute({ toolName: "exec", params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "x" } } }, ctx, agents),
-		{ params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "openclaw:agent:ada:ops-a" } } },
+		{ params: { command: "msg send --reply-to m1 < r.md", env: { A: "1", BEAKDROP_ROUTE: "openclaw:agent:ada:ops-a", BEAKDROP_CLASS: "normal", BEAKDROP_ORIGIN: "agent:ada:ops-a" } } },
 	);
-	// a session key that is not a valid route: the model's value is still dropped, nothing is added
-	assert.deepEqual(withRoute({ toolName: "exec", params: { command: "msg pending", env: { BEAKDROP_ROUTE: "x" } } }, { agentId: "ada", sessionKey: "agent:ada:a b" }, agents), {
-		params: { command: "msg pending", env: {} },
+	// a session key that is not a valid route: the model's values are still dropped, no route or origin is added
+	assert.deepEqual(withRoute({ toolName: "exec", params: { command: "msg pending", env: { BEAKDROP_ROUTE: "x", BEAKDROP_CLASS: "human" } } }, { agentId: "ada", sessionKey: "agent:ada:a b" }, agents), {
+		params: { command: "msg pending", env: { BEAKDROP_CLASS: "normal" } },
 	});
 	// not ours: other tools, other commands, other agents
 	assert.equal(withRoute({ toolName: "exec", params: { command: "ls" } }, ctx, agents), undefined);
@@ -183,16 +184,36 @@ test("the Mailbox rules go only into the system prompt of served agents", () => 
 	assert.equal(rulesFor({}, agents), undefined);
 });
 
-test("the main session and channel chats get no route (mail must not queue behind people's messages there)", () => {
+test("the main session and channel chats get no route (mail must not queue behind people's messages there), and send as human", () => {
 	const agents = new Set(["ada"]);
-	for (const key of ["agent:ada:main", "agent:ada:telegram:default:direct:12345", "agent:ada:telegram:group:-100:topic:7", "agent:ada:slack:channel:C1"]) {
+	for (const key of ["agent:ada:main", "agent:ada:telegram:default:direct:12345", "agent:ada:telegram:group:-100:topic:7", "agent:ada:slack:channel:C1", "agent:ada:line-personal:group:c0123"]) {
 		assert.deepEqual(withRoute({ toolName: "msg__send", params: { body: "x", route: "evil" } }, { agentId: "ada", sessionKey: key }, agents), {
-			params: { body: "x" },
+			params: { body: "x", class: "human", origin: key },
 		});
 		assert.deepEqual(
 			withRoute({ toolName: "exec", params: { command: "msg send" } }, { agentId: "ada", sessionKey: key }, agents),
-			{ params: { command: "msg send", env: {} } },
+			{ params: { command: "msg send", env: { BEAKDROP_CLASS: "human", BEAKDROP_ORIGIN: key } } },
 		);
+	}
+	// reads carry no class (an esapp-msg read takes none)
+	assert.deepEqual(withRoute({ toolName: "msg__read", params: { id: "T1", class: "human" } }, { agentId: "ada", sessionKey: "agent:ada:main" }, agents), {
+		params: { id: "T1" },
+	});
+});
+
+test("OpenChat stays out of the human class: its rooms are normal and its agents are never tagged", () => {
+	assert.equal(classFor("ollie", "agent:ollie:line-personal:group:m1a2b3"), "normal");
+	assert.equal(classFor("ollie", "agent:ollie:line-personal:group:c1a2b3"), "human");
+	assert.equal(classFor("ollie", "agent:ollie:line-personal:default:direct:u1"), "human");
+	for (const key of ["agent:ollie:msg:T1", "agent:ollie:cron:c1", "agent:ollie:ops-a", "agent:ollie:subagent:x", "agent:ollie:todo", "agent:other:main"]) {
+		assert.equal(classFor("ollie", key), "normal", key);
+	}
+	// the OpenChat moderators are not Beakdrop agents: their calls pass through untouched
+	const agents = new Set(["ollie"]);
+	for (const agentId of ["openchat-mycoffee", "openchat-clavesocial", "line-shared"]) {
+		const ctx = { agentId, sessionKey: `agent:${agentId}:line-personal:group:m1a2b3` };
+		assert.equal(withRoute({ toolName: "msg__send", params: { body: "x" } }, ctx, agents), undefined);
+		assert.equal(withRoute({ toolName: "exec", params: { command: "msg send" } }, ctx, agents), undefined);
 	}
 });
 

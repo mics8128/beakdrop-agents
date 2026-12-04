@@ -509,7 +509,7 @@ Read the whole thread before acting, then follow the Mailbox rules: reply in thi
 };
 
 // src/index.ts
-var VERSION = "0.7.2";
+var VERSION = "0.8.0";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 function prompt(ev) {
@@ -597,23 +597,41 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
 var MAILBOX_TOOL = /^msg__(send|read)$/;
 var DISPATCHED = /^mcp:msg:msg__(send|read)$/;
 var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function routed(args, route) {
-  const { route: _r, route_replace: _rr, ...rest } = args;
-  return route ? { ...rest, route } : rest;
+function classFor(agentId, sessionKey) {
+  if (sessionKey === `agent:${agentId}:main`)
+    return "human";
+  const seg = sessionKey.split(":");
+  const openChat = seg.some((s) => s.startsWith("line")) && seg.some((s, i) => s === "group" && seg[i + 1]?.startsWith("m"));
+  return !openChat && seg.some((s) => s === "direct" || s === "group" || s === "channel") ? "human" : "normal";
+}
+function routed(args, tag, send) {
+  const { route: _r, route_replace: _rr, class: _c, origin: _o, ...rest } = args;
+  return { ...rest, ...tag.route ? { route: tag.route } : {}, ...send && tag.class ? { class: tag.class } : {}, ...send && tag.origin ? { origin: tag.origin } : {} };
 }
 function withRoute(event, ctx, agents) {
   if (!ctx.agentId || !agents.has(ctx.agentId))
     return;
-  const route = ctx.sessionKey ? routeFor(ctx.agentId, ctx.sessionKey) : undefined;
+  const key = ctx.sessionKey;
+  const tag = key ? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key), origin: ROUTE.test(key) ? key : undefined } : {};
   const p = event.params;
   if (MAILBOX_TOOL.test(event.toolName))
-    return { params: routed(p, route) };
+    return { params: routed(p, tag, event.toolName === "msg__send") };
   if (event.toolName === "dispatch_action" && typeof p.id === "string" && DISPATCHED.test(p.id) && isObject(p.args)) {
-    return { params: { ...p, args: routed(p.args, route) } };
+    return { params: { ...p, args: routed(p.args, tag, p.id.endsWith("send")) } };
   }
   if (event.toolName === "exec" && typeof p.command === "string" && /\bmsg\b/.test(p.command)) {
-    const { BEAKDROP_ROUTE: _b, ...env } = isObject(p.env) ? p.env : {};
-    return { params: { ...p, env: route ? { ...env, BEAKDROP_ROUTE: route } : env } };
+    const { BEAKDROP_ROUTE: _b, BEAKDROP_CLASS: _c, BEAKDROP_ORIGIN: _o, ...env } = isObject(p.env) ? p.env : {};
+    return {
+      params: {
+        ...p,
+        env: {
+          ...env,
+          ...tag.route ? { BEAKDROP_ROUTE: tag.route } : {},
+          ...tag.class ? { BEAKDROP_CLASS: tag.class } : {},
+          ...tag.origin ? { BEAKDROP_ORIGIN: tag.origin } : {}
+        }
+      }
+    };
   }
   return;
 }
@@ -694,6 +712,7 @@ var src_default = {
 };
 export {
   VERSION,
+  classFor,
   src_default as default,
   inFlightKey,
   makeTrigger,
