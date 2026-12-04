@@ -274,3 +274,13 @@ test("config: perAgent is a whole number >= 0", () => {
 	assert.equal(typeof parseConfig({ ...base, perAgent: 0 }), "object");
 	for (const bad of [-1, 1.5, "1", Number.NaN]) assert.equal(typeof parseConfig({ ...base, perAgent: bad }), "string");
 });
+
+test("a schedule running in a person's conversation sends as normal; a message run stays human", () => {
+	for (const trigger of ["cron", "heartbeat", "event", "manual"]) assert.equal(classFor("ollie", "agent:ollie:main", trigger), "normal", trigger);
+	assert.equal(classFor("ollie", "agent:ollie:main", "user"), "human");
+	assert.equal(classFor("ollie", "agent:ollie:telegram:default:direct:1", "user"), "human");
+	assert.deepEqual(
+		withRoute({ toolName: "exec", params: { command: "msg send" } }, { agentId: "ollie", sessionKey: "agent:ollie:main", trigger: "cron" }, new Set(["ollie"])),
+		{ params: { command: "msg send", env: { BEAKDROP_CLASS: "normal", BEAKDROP_ORIGIN: "agent:ollie:main" } } },
+	);
+});

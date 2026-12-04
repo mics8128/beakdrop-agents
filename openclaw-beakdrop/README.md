@@ -25,7 +25,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   stored such a route.
 - **Class** (measured only, changes no wake): every `send` also carries `class` and `origin` (`BEAKDROP_CLASS`,
   `BEAKDROP_ORIGIN` for the CLI): `human` when sent from `main` or a channel chat, except LINE OpenChat rooms (group
-  ids starting with `m`), `normal` otherwise, and the sending session key. Needs an esapp-msg that knows these fields.
+  ids starting with `m`) in a run started by a message, `normal` otherwise (schedules, wakes), and the sending session key. Needs an esapp-msg that knows these fields.
 - A turn counts as done once OpenClaw accepts it (without `perAgent`). OpenClaw resumes interrupted turns after a
   restart itself.
 - **One turn at a time** (`perAgent`, see Configure): without it every thread with mail starts its turn at once.
@@ -50,7 +50,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.8.0 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.8.1 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.

@@ -12,7 +12,7 @@ import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, start
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.8.0";
+export const VERSION = "0.8.1";
 const ID = "openclaw-beakdrop";
 
 // The few OpenClaw plugin API shapes this plugin uses (OpenClaw 2026.11.10).
@@ -42,6 +42,8 @@ export interface ToolCallEvent {
 export interface ToolCtx {
 	agentId?: string;
 	sessionKey?: string;
+	/** Run origin as OpenClaw reports it: "user" for a message, else "cron", "heartbeat", "event", "manual", ... */
+	trigger?: string;
 }
 interface PluginApi extends EnqueueApi {
 	registrationMode?: string;
@@ -185,9 +187,11 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 /**
  * Fast path phase 0 (ollie-design FAST-PATH-DESIGN): mail sent from a person's conversation is "human", the rest
  * "normal". A person's conversation is the main session (private chats) or a channel chat, except LINE OpenChat rooms
- * (group ids starting with m): those are public, and their agents are not ours anyway.
+ * (group ids starting with m): those are public, and their agents are not ours anyway. A run not started by a message
+ * (trigger cron, heartbeat, event, ...: a schedule running in main) is normal; no trigger reported falls back to the key.
  */
-export function classFor(agentId: string, sessionKey: string): "human" | "normal" {
+export function classFor(agentId: string, sessionKey: string, trigger?: string): "human" | "normal" {
+	if (trigger && trigger !== "user") return "normal";
 	if (sessionKey === `agent:${agentId}:main`) return "human";
 	const seg = sessionKey.split(":");
 	const openChat = seg.some((s) => s.startsWith("line")) && seg.some((s, i) => s === "group" && seg[i + 1]?.startsWith("m"));
@@ -213,7 +217,7 @@ export function withRoute(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySe
 	if (!ctx.agentId || !agents.has(ctx.agentId)) return undefined;
 	const key = ctx.sessionKey;
 	const tag: Tag = key
-		? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key), origin: ROUTE.test(key) ? key : undefined }
+		? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key, ctx.trigger), origin: ROUTE.test(key) ? key : undefined }
 		: {};
 	const p = event.params;
 	if (MAILBOX_TOOL.test(event.toolName)) return { params: routed(p, tag, event.toolName === "msg__send") };

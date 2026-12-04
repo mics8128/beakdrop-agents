@@ -509,7 +509,7 @@ Read the whole thread before acting, then follow the Mailbox rules: reply in thi
 };
 
 // src/index.ts
-var VERSION = "0.8.0";
+var VERSION = "0.8.1";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 function prompt(ev) {
@@ -597,7 +597,9 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
 var MAILBOX_TOOL = /^msg__(send|read)$/;
 var DISPATCHED = /^mcp:msg:msg__(send|read)$/;
 var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function classFor(agentId, sessionKey) {
+function classFor(agentId, sessionKey, trigger) {
+  if (trigger && trigger !== "user")
+    return "normal";
   if (sessionKey === `agent:${agentId}:main`)
     return "human";
   const seg = sessionKey.split(":");
@@ -612,7 +614,7 @@ function withRoute(event, ctx, agents) {
   if (!ctx.agentId || !agents.has(ctx.agentId))
     return;
   const key = ctx.sessionKey;
-  const tag = key ? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key), origin: ROUTE.test(key) ? key : undefined } : {};
+  const tag = key ? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key, ctx.trigger), origin: ROUTE.test(key) ? key : undefined } : {};
   const p = event.params;
   if (MAILBOX_TOOL.test(event.toolName))
     return { params: routed(p, tag, event.toolName === "msg__send") };
