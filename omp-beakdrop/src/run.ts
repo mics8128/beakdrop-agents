@@ -4,12 +4,13 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import type { Logger, TriggerResult, WakeEvent } from "../../core/src/index.ts";
+import { isReport, type Logger, type TriggerResult, type WakeEvent } from "../../core/src/index.ts";
+import { MATTER_TOOLS, matterCard } from "../../core/src/matter.ts";
 import { CARD_DIR, liveCards } from "./card.ts";
 import type { Config, Identity } from "./config.ts";
 import { deliver, SOCKET_DIR, socketPath } from "./direct.ts";
 import { dispatchPrompt, getThread, ownAddress, parseChoice, reply, runDispatcher } from "./dispatch.ts";
-import { MAILBOX_TOOLS, mcpTool, routeSessionId, wakePrompt } from "./route.ts";
+import { MAILBOX_TOOLS, mcpTool, matterPrompt, routeSessionId, wakePrompt } from "./route.ts";
 
 /** Session file and its recorded cwd for an omp session id, or undefined when not found. */
 export function findSession(sessionsDir: string, id: string): { file: string; cwd: string } | undefined {
@@ -70,8 +71,9 @@ export function underRoots(dir: string, roots: string[]): boolean {
 	});
 }
 
-/** Conversation key for core's no-overlap rule: the route when it will be resumed, else the thread. */
+/** Conversation key for core's no-overlap rule: the matter, else the route when it will be resumed, else the thread. */
 export function conversation(ev: WakeEvent): string {
+	if (ev.matter_id) return ev.matter_id;
 	return !ev.external && routeSessionId(ev.route) ? ev.route! : ev.thread_id;
 }
 
@@ -79,6 +81,8 @@ export interface Plan {
 	argv: string[];
 	cwd: string;
 	resumed: boolean;
+	/** Added to the run's environment. */
+	env?: Record<string, string>;
 }
 
 /**
@@ -89,7 +93,9 @@ export interface Plan {
  */
 export function policyFile(cfg: Config, id: Identity, external: boolean): { file: string; builtins: string[] } {
 	const builtins = external ? id.tools.external : id.tools.internal;
-	const approval = Object.fromEntries([...MAILBOX_TOOLS.map(t => mcpTool(id.mcpServer, t)), ...builtins].map(t => [t, "allow"]));
+	// External mail is untrusted: its run gets no matter tools.
+	const matter = external ? [] : MATTER_TOOLS.map(t => t.name);
+	const approval = Object.fromEntries([...MAILBOX_TOOLS.map(t => mcpTool(id.mcpServer, t)), ...builtins, ...matter].map(t => [t, "allow"]));
 	const file = join(dirname(cfg.stateFile), `policy-${id.agent}-${external ? "external" : "internal"}.yml`);
 	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 	const overlay = { tools: { approvalMode: "always-ask", approval }, memory: { backend: "off" }, autolearn: { enabled: false } };
@@ -98,8 +104,8 @@ export function policyFile(cfg: Config, id: Identity, external: boolean): { file
 }
 
 /** The omp argv for an event; undefined when the event must be dropped. Never goes through a shell. */
-export function plan(cfg: Config, id: Identity, ev: WakeEvent, log: Logger): Plan | undefined {
-	const prompt = wakePrompt(ev);
+export function plan(cfg: Config, id: Identity, ev: WakeEvent, log: Logger, text?: string): Plan | undefined {
+	const prompt = text ?? wakePrompt(ev);
 	if (!prompt) {
 		log.warn("dropping event with an unexpected thread id or seq", { id: ev.id });
 		return undefined;
@@ -130,7 +136,7 @@ export function runOmp(cfg: Config, p: Plan, signal: AbortSignal, log: Logger): 
 	const child = spawn(cfg.omp, p.argv, {
 		cwd: p.cwd,
 		// BUN_BE_BUN runs this service on omp's embedded Bun; inherited, it would turn omp itself into Bun.
-		env: { ...process.env, BUN_BE_BUN: undefined, BEAKDROP_WAKE: "1" },
+		env: { ...process.env, BUN_BE_BUN: undefined, BEAKDROP_WAKE: "1", BEAKDROP_MATTER: undefined, ...p.env },
 		stdio: ["ignore", "ignore", "pipe"],
 	});
 	let stderr = "";
@@ -162,6 +168,25 @@ export function runOmp(cfg: Config, p: Plan, signal: AbortSignal, log: Logger): 
 		finish("retry");
 	});
 	return promise;
+}
+
+/**
+ * A matter.* event: a new omp run whose prompt is a fixed line plus the matter's card. matter.done (only sent with an
+ * origin) resumes the conversation the matter was created in when that is one of ours; the others get a new one. The
+ * run's msg calls carry the matter (BEAKDROP_MATTER).
+ */
+async function matterRun(cfg: Config, id: Identity, ev: WakeEvent, signal: AbortSignal, log: Logger): Promise<TriggerResult> {
+	const line = matterPrompt(ev);
+	if (!line || (ev.type === "matter.done" && !isReport(ev))) {
+		log.warn("dropping matter event with an unexpected matter id or no origin", { id: ev.id });
+		return "ok";
+	}
+	const card = await matterCard({ url: cfg.url, token: id.token }, ev.matter_id!);
+	const report = ev.type === "matter.done";
+	const p = plan(cfg, id, { ...ev, route: report ? ev.origin : undefined }, log, card ? `${line}\n${card}` : line);
+	if (!p) return "ok";
+	log.info("waking omp for a matter", { id: ev.id, matter: ev.matter_id, type: ev.type, resumed: p.resumed });
+	return runOmp(cfg, report ? p : { ...p, env: { BEAKDROP_MATTER: ev.matter_id! } }, signal, log);
 }
 
 /**
@@ -224,12 +249,13 @@ export function makeTrigger(cfg: Config, log: Logger, socketDir = SOCKET_DIR, ca
 			log.error("event for an identity not in the config", { id: ev.id, agent: ev.agent });
 			return "ok";
 		}
+		if (ev.type.startsWith("matter.")) return matterRun(cfg, id, ev, signal, log);
 		const p = plan(cfg, id, ev, log);
 		if (!p) return "ok";
 		// Only when the routed session would be resumed: never for external mail, never outside roots.
 		const sid = p.resumed ? routeSessionId(ev.route) : undefined;
 		if (sid && ev.type !== "thread.done") {
-			const req = { thread_id: ev.thread_id, seq: ev.seq, event_id: ev.id, type: ev.type };
+			const req = { thread_id: ev.thread_id, seq: ev.seq, event_id: ev.id, type: ev.type as "message.created" | "thread.assigned" };
 			const r = await deliver(sid, req, 5000, socketDir);
 			if (r === "delivered") {
 				log.info("delivered into the open conversation", { id: ev.id, thread: ev.thread_id });

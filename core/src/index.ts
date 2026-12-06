@@ -7,13 +7,27 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, wr
 import { dirname } from "node:path";
 
 /** Wake protocol version this core speaks (sent as X-Wake-Protocol). */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
-export type WakeEventType = "message.created" | "thread.assigned" | "thread.done" | "thread.sla_warn" | "thread.sla_late" | "thread.sla_overdue";
+export type WakeEventType =
+	| "message.created"
+	| "thread.assigned"
+	| "thread.done"
+	| "thread.sla_warn"
+	| "thread.sla_late"
+	| "thread.sla_overdue"
+	| "matter.due"
+	| "matter.delivered"
+	| "matter.note"
+	| "matter.done";
 
 const isSla = (t: WakeEventType) => t.startsWith("thread.sla_");
-/** A human-request thread's thread.done for the agent that dispatched it: a turn to answer the person (PROTOCOL.md). */
-export const isReport = (ev: WakeEvent) => ev.type === "thread.done" && ev.human === true && typeof ev.origin === "string" && ev.origin !== "";
+const isMatter = (t: WakeEventType) => t.startsWith("matter.");
+/** What queued events coalesce on: the matter for matter.* events, else the thread. */
+const keyOf = (ev: WakeEvent) => ev.matter_id || ev.thread_id;
+/** A human-request thread's thread.done, or a matter.done, for the agent that dispatched it: a turn to answer the person (PROTOCOL.md). */
+export const isReport = (ev: WakeEvent) =>
+	(ev.type === "matter.done" || (ev.type === "thread.done" && ev.human === true)) && typeof ev.origin === "string" && ev.origin !== "";
 
 /** One event from GET /api/wake/events; `id` comes from the SSE `id:` line, the rest from `data:`. */
 export interface WakeEvent {
@@ -34,6 +48,11 @@ export interface WakeEvent {
 	origin?: string;
 	/** Human thread's thread.done: unix seconds of the newest message not from the dispatcher (the delivery). */
 	delivered_at?: number;
+	/** matter.*: the matter, e.g. "T2013" (thread_id is empty); matter.done also carries `result` ("done" | "cancelled"). */
+	matter_id?: string;
+	result?: string;
+	/** message.created / thread.assigned: open matters the thread is attached to. */
+	matters?: string[];
 }
 
 /** Shared part of every plugin's configuration. Plugins add their own fields next to these. */
@@ -61,12 +80,12 @@ export interface WakeOptions extends CoreConfig {
 	/** Absolute path of the JSON state file; keep it outside the install directory so reinstalls keep it. */
 	stateFile: string;
 	/**
-	 * Starts one agent turn for a message.created, thread.assigned, thread.sla_* or report (isReport) event (any other
+	 * Starts one agent turn for a message.created, thread.assigned, thread.sla_*, matter.due/delivered/note or report (isReport) event (any other
 	 * thread.done never reaches it; core uses it to cancel queued work). Resolve after the turn is handed off or finished (with `perAgent`: finished); `signal`
 	 * aborts on stop(). Runs for the same conversation never overlap: a new event during a run queues one more run after it.
 	 */
 	trigger(event: WakeEvent, signal: AbortSignal): Promise<TriggerResult>;
-	/** Conversation a run belongs to, for the no-overlap rule. Default: event.route ?? event.thread_id. */
+	/** Conversation a run belongs to, for the no-overlap rule. Default: event.matter_id ?? event.route ?? event.thread_id. */
 	conversation?(event: WakeEvent): string;
 	/** Machine-wide limit on concurrent triggers. Default 2; OpenClaw passes Infinity (it queues per session). */
 	maxConcurrent?: number;
@@ -209,7 +228,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 	const log = o.log ?? consoleLog;
 	const maxConcurrent = o.maxConcurrent ?? 2;
 	const rate = o.rate ?? { max: 20, windowMs: 10 * 60_000 };
-	const conversation = o.conversation ?? ((e: WakeEvent) => e.route ?? e.thread_id);
+	const conversation = o.conversation ?? ((e: WakeEvent) => e.matter_id || (e.route ?? e.thread_id));
 	const base = o.url.replace(/\/+$/, "");
 	const instance = randomUUID();
 	const perAgent = o.perAgent ?? 0;
@@ -259,13 +278,15 @@ export function startWake(options: WakeOptions): WakeHandle {
 			ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
 			if (ids.unanswered) delete ids.unanswered[ev.thread_id];
 			if (isReport(ev)) ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
-		} else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type)) {
-			// Coalesce: one waiting run per thread is enough, the agent rereads the whole thread. An SLA event only
+		} else if (ev.type === "matter.done" && !isReport(ev)) {
+			// No origin: nobody to report to.
+		} else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type) || isMatter(ev.type)) {
+			// Coalesce: one waiting run per thread (matter.*: per matter and type) is enough, the agent rereads the whole thread. An SLA event only
 			// replaces one of its own type: it carries facts a mail wake does not and must not swallow one.
 			const urgent = perAgent > 0 && fromStream;
 			const nextAt = Date.now() + (urgent && !isHuman(ev) ? times.urgentDelayMs : 0);
-			const same = (t: WakeEventType) => t === ev.type || (!isSla(t) && !isSla(ev.type));
-			const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id && same(it.event.type));
+			const same = (t: WakeEventType) => t === ev.type || (!isSla(t) && !isSla(ev.type) && !isMatter(t) && !isMatter(ev.type));
+			const waiting = ids.queue.find((it) => !it.running && keyOf(it.event) === keyOf(ev) && same(it.event.type));
 			if (!waiting) ids.queue.push({ event: ev, attempts: 0, nextAt, ...(urgent ? { urgent } : {}) });
 			else if (perAgent > 0) Object.assign(waiting, { event: ev, attempts: 0, nextAt: Math.min(waiting.nextAt, nextAt), urgent: urgent || !!waiting.urgent, recheck: false });
 			else Object.assign(waiting, { event: ev, attempts: 0, nextAt });

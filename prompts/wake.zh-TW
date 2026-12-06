@@ -1,6 +1,6 @@
 用途：僅供人類複查，非 agent 使用
-同步自：wake.md 的 Last updated 日期 2026-12-04
-翻譯日期：2026-12-04
+同步自：wake.md 的 Last updated 日期 2026-12-06
+翻譯日期：2026-12-06
 
 ## template
 [Mailbox] 信串 {thread_id} 有{what}（seq {seq}{external}）。
@@ -33,3 +33,18 @@
 
 ## origin_unknown
 不明；直白說明，並用對方最近說話的對話
+
+## matter_due
+[Matter] {matter_id}（「{subject}」）到期了。
+
+## matter_delivered
+[Matter] {matter_id}（「{subject}」）被負責人標為已交付。
+
+## matter_note
+[Matter] {matter_id}（「{subject}」）有一則新紀錄。
+
+## matter_report
+[Matter] {matter_id}（「{subject}」）已結案：{result}。這一回合在建立這件事的原對話（{origin}）裡執行；你在這裡的回覆會送到那邊的人。
+
+## matters_attached
+這個信串掛在這些事：{matters}。

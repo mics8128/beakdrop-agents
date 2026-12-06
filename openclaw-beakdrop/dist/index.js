@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
-var PROTOCOL_VERSION = 2;
+var PROTOCOL_VERSION = 3;
 var isSla = (t) => t.startsWith("thread.sla_");
-var isReport = (ev) => ev.type === "thread.done" && ev.human === true && typeof ev.origin === "string" && ev.origin !== "";
+var isMatter = (t) => t.startsWith("matter.");
+var keyOf = (ev) => ev.matter_id || ev.thread_id;
+var isReport = (ev) => (ev.type === "matter.done" || ev.type === "thread.done" && ev.human === true) && typeof ev.origin === "string" && ev.origin !== "";
 var RETRY_DELAYS_MS = [60000, 5 * 60000, 15 * 60000];
 var DEFAULT_POLL_MINUTES = 30;
 var QUEUE_TIMES = { urgentDelayMs: 1e4, softTimeoutMs: 10 * 60000, recheckMs: 2 * 3600000 };
@@ -68,7 +70,7 @@ function startWake(options) {
   const log = o.log ?? consoleLog;
   const maxConcurrent = o.maxConcurrent ?? 2;
   const rate = o.rate ?? { max: 20, windowMs: 10 * 60000 };
-  const conversation = o.conversation ?? ((e) => e.route ?? e.thread_id);
+  const conversation = o.conversation ?? ((e) => e.matter_id || (e.route ?? e.thread_id));
   const base = o.url.replace(/\/+$/, "");
   const instance = randomUUID();
   const perAgent = o.perAgent ?? 0;
@@ -120,11 +122,11 @@ function startWake(options) {
         delete ids.unanswered[ev.thread_id];
       if (isReport(ev))
         ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
-    } else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type)) {
+    } else if (ev.type === "matter.done" && !isReport(ev)) {} else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type) || isMatter(ev.type)) {
       const urgent = perAgent > 0 && fromStream;
       const nextAt = Date.now() + (urgent && !isHuman(ev) ? times.urgentDelayMs : 0);
-      const same = (t) => t === ev.type || !isSla(t) && !isSla(ev.type);
-      const waiting = ids.queue.find((it) => !it.running && it.event.thread_id === ev.thread_id && same(it.event.type));
+      const same = (t) => t === ev.type || !isSla(t) && !isSla(ev.type) && !isMatter(t) && !isMatter(ev.type);
+      const waiting = ids.queue.find((it) => !it.running && keyOf(it.event) === keyOf(ev) && same(it.event.type));
       if (!waiting)
         ids.queue.push({ event: ev, attempts: 0, nextAt, ...urgent ? { urgent } : {} });
       else if (perAgent > 0)
@@ -492,6 +494,225 @@ ${val}` : val;
   return { stop: () => end(true).then(() => done), done };
 }
 
+// ../core/src/matter.ts
+import { existsSync, readFileSync as readFileSync2 } from "node:fs";
+var MATTER_ID = /^T[0-9]{1,9}$/;
+var s = (description) => ({ type: "string", description });
+var strings = (description) => ({ type: "array", description, items: { type: "string" } });
+var id = s("Matter number, e.g. T2013");
+var wait = {
+  type: "object",
+  additionalProperties: false,
+  required: ["who", "where"],
+  properties: {
+    who: s("Who the matter waits on: a name, a mailbox identity, or 外部:<name>"),
+    where: s("Where: session:<key>, msg:<thread id>, voice:<device>, email:<address>, note:<text>, or any non-empty string"),
+    verify: s("How the answer is verified (optional)")
+  }
+};
+var waits = { type: "array", description: "Whom the matter waits on; on update the list replaces the old one (an entry with id keeps its asks)", items: wait };
+var ask = (what) => ({
+  type: "object",
+  additionalProperties: false,
+  required: ["wait", "text"],
+  properties: { wait: s("Wait id or who@where"), text: s(what) }
+});
+var obj = (properties, required) => ({ type: "object", additionalProperties: false, ...required ? { required } : {}, properties });
+var MATTER_TOOLS = [
+  {
+    name: "matter_add",
+    description: "Creates a matter (事) on the mailbox server; returns its card. The calling conversation and run are recorded as its origin.",
+    parameters: obj({
+      title: s("Matter title"),
+      due: s("Due time, 'YYYY-MM-DD HH:MM' (Asia/Taipei) or unix seconds"),
+      next: s("The next step"),
+      owner: s("Mailbox identity of the owner; default: the caller"),
+      requester: s("Mailbox identity that asked for it"),
+      detail: s("Background text"),
+      threads: strings("Thread ids the matter is attached to"),
+      waits,
+      note: s("First log entry")
+    }, ["title", "due", "next"])
+  },
+  {
+    name: "matter_list",
+    description: "Lists matters, one line each. Default: not closed, owned or requested by the caller.",
+    parameters: obj({
+      scope: { ...s("mine: owned or requested by the caller; all: every matter"), enum: ["mine", "all"] },
+      owner: s("Owner mailbox identity"),
+      requester: s("Requester mailbox identity"),
+      who: s("Matters waiting on this who"),
+      where: s("Matters waiting at this where"),
+      state: s("open, waiting, verifying, delivered, done, cancelled, or active (not closed; default)"),
+      overdue: { type: "boolean", description: "Only matters past their due time" },
+      thread: s("Matters attached to this thread id"),
+      q: s("Search in title, old numbers and T numbers"),
+      limit: { type: "number", description: "Maximum lines; default 100, at most 500" }
+    })
+  },
+  {
+    name: "matter_get",
+    description: "Returns the full card of a matter: fields, waits with asks and replies, threads, log.",
+    parameters: obj({ id }, ["id"])
+  },
+  {
+    name: "matter_update",
+    description: "Changes fields of a matter; only the owner or requester may. State delivered notifies the requester.",
+    parameters: obj({
+      id,
+      title: s("Matter title"),
+      owner: s("Owner mailbox identity"),
+      requester: s("Requester mailbox identity"),
+      due: s("Due time, 'YYYY-MM-DD HH:MM' (Asia/Taipei) or unix seconds"),
+      next: s("The next step"),
+      detail: s("Background text"),
+      state: { ...s("open, waiting, verifying or delivered"), enum: ["open", "waiting", "verifying", "delivered"] },
+      threads_add: strings("Thread ids to attach"),
+      threads_remove: strings("Thread ids to detach"),
+      waits,
+      ask: ask("Text asked"),
+      answer: ask("Text of the reply"),
+      note: s("A log entry")
+    }, ["id"])
+  },
+  {
+    name: "matter_note",
+    description: "Adds a log entry to a matter; anyone may. A note from outside the owner's department notifies the owner.",
+    parameters: obj({ id, text: s("Log entry") }, ["id", "text"])
+  },
+  {
+    name: "matter_close",
+    description: "Closes a matter as done or cancelled; only the owner or requester may. A matter with an origin reports back to its creator.",
+    parameters: obj({ id, result: { ...s("done or cancelled"), enum: ["done", "cancelled"] }, evidence: s("Evidence for done, or the reason for cancelled") }, ["id", "result", "evidence"])
+  }
+];
+var MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close.";
+function parseDirectory(text) {
+  const people = new Map;
+  const groups = new Map;
+  let section = "";
+  let heading = "";
+  let block;
+  for (const l of text.split(`
+`)) {
+    if (l.startsWith("## "))
+      section = l.slice(3).trim();
+    else if (l.startsWith("### "))
+      heading = l.slice(4).trim();
+    const open = /^<!-- members:(\w+) -->/.exec(l);
+    if (open)
+      groups.set(open[1], block = { name: heading, members: [] });
+    else if (l.startsWith("<!-- /members:"))
+      block = undefined;
+    else if (block && l.startsWith("- "))
+      block.members.push(l.slice(2).split("（")[0].trim());
+    else if (section === "人物" && l.startsWith("|")) {
+      const [who, real] = l.split("|").slice(1).map((c) => c.trim());
+      if (who && who !== "稱呼" && !/^:?-+:?$/.test(who))
+        people.set(who, real ?? "");
+    }
+  }
+  return { people, groups };
+}
+var str = (v) => typeof v === "string" ? v.trim() : "";
+function waitFacts(waits, env) {
+  if (!Array.isArray(waits))
+    return [];
+  let dir;
+  const out = [];
+  if (env.directoryFile) {
+    if (existsSync(env.directoryFile))
+      dir = parseDirectory(readFileSync2(env.directoryFile, "utf8"));
+    else
+      out.push(`找誰.md 讀不到（${env.directoryFile}），人物表與群成員沒有核對`);
+  }
+  for (const w of waits) {
+    const who = str(w?.who);
+    const where = str(w?.where);
+    let name;
+    if (dir && who && !who.startsWith("外部")) {
+      name = [...dir.people.keys()].find((k) => k.toLowerCase() === who.toLowerCase());
+      if (!name && !env.agents?.has(who))
+        out.push(`「${who}」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：${[...dir.people.keys()].join("、")}`);
+    }
+    const key = where.startsWith("session:") ? where.slice(8) : undefined;
+    if (key && env.sessions && !env.sessions.has(key))
+      out.push(`${where} 不在本部門的對話清單`);
+    const gid = name && key ? /:group:([0-9a-z]+)$/i.exec(key)?.[1] : undefined;
+    const g = gid ? dir.groups.get(gid) : undefined;
+    const real = name ? dir.people.get(name) : undefined;
+    const has = (m) => m.includes(name) || !!real && m.includes(real);
+    if (g && !has(g.members)) {
+      const at = [...dir.groups.values()].filter((x) => has(x.members)).map((x) => x.name);
+      out.push(`${name} 不在「${g.name}」群（找誰.md 成員）；他在：${at.join("、") || "（名冊上沒有他在的群）"}`);
+    }
+  }
+  return out;
+}
+var ADD = ["title", "due", "next", "owner", "requester", "detail", "threads", "waits", "note"];
+var UPDATE = ["title", "owner", "requester", "due", "next", "detail", "state", "threads_add", "threads_remove", "waits", "ask", "answer", "note"];
+var LIST = ["scope", "owner", "requester", "who", "where", "state", "thread", "q", "limit"];
+var pick = (p, keys) => Object.fromEntries(keys.filter((k) => p[k] !== undefined).map((k) => [k, p[k]]));
+function matterId(v) {
+  const m = /^T?([0-9]{1,9})$/i.exec(str(v));
+  if (!m)
+    throw new Error(`'${str(v)}' is not a matter number (T2013)`);
+  return `T${m[1]}`;
+}
+async function call(env, method, path, body) {
+  const res = await fetch(`${env.url.replace(/\/+$/, "")}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${env.token}`, ...body === undefined ? {} : { "Content-Type": "application/json" } },
+    ...body === undefined ? {} : { body: JSON.stringify(body) }
+  });
+  const json = await res.json().catch(() => ({}));
+  const text = typeof json.text === "string" ? json.text : typeof json.error === "string" ? json.error : `HTTP ${res.status}`;
+  if (!res.ok)
+    throw new Error(text);
+  return text;
+}
+async function runMatterTool(name, p, env) {
+  let text;
+  let facts = [];
+  switch (name) {
+    case "matter_add":
+      text = await call(env, "POST", "/api/matters", { ...pick(p, ADD), ...env.origin ? { origin: env.origin } : {}, ...env.originRun ? { origin_run: env.originRun } : {} });
+      facts = waitFacts(p.waits, env);
+      break;
+    case "matter_list": {
+      const q = new URLSearchParams(Object.entries(pick(p, LIST)).map(([k, v]) => [k, String(v)]));
+      if (p.overdue === true)
+        q.set("overdue", "1");
+      text = await call(env, "GET", `/api/matters?${q}`);
+      break;
+    }
+    case "matter_get":
+      text = await call(env, "GET", `/api/matters/${matterId(p.id)}`);
+      break;
+    case "matter_update":
+      text = await call(env, "PATCH", `/api/matters/${matterId(p.id)}`, pick(p, UPDATE));
+      facts = waitFacts(p.waits, env);
+      break;
+    case "matter_note":
+      text = await call(env, "POST", `/api/matters/${matterId(p.id)}/notes`, { text: p.text });
+      break;
+    case "matter_close":
+      text = await call(env, "POST", `/api/matters/${matterId(p.id)}/close`, { result: p.result, evidence: p.evidence });
+      break;
+    default:
+      throw new Error(`unknown matter tool ${name}`);
+  }
+  return [text, ...facts].join(`
+`);
+}
+async function matterCard(env, matter) {
+  try {
+    return await call(env, "GET", `/api/matters/${matter}`);
+  } catch {
+    return;
+  }
+}
+
 // src/prompts.gen.ts
 var RULES = `# Mailbox rules
 A thread is a work item: its assignee owns it; done closes it. New mail reopens a done thread.
@@ -523,14 +744,21 @@ Tell the person, in their original conversation ({origin}), that it is in progre
 Message your owner privately on Telegram now, in one message with these facts. You are not on this thread and cannot read it.`,
   report: `[Mailbox] Human request closed: thread {thread_id} ("{subject}") is done. This turn runs in the conversation the request came from ({origin}); your reply here goes to the person who asked.
 Read the whole thread, then answer them in a few sentences: the result, or what they still need to do. No mail, no done: the thread is already closed.`,
-  origin_unknown: "not known; say so plainly and use the conversation the person last wrote in"
+  origin_unknown: "not known; say so plainly and use the conversation the person last wrote in",
+  matter_due: '[Matter] {matter_id} ("{subject}") reached its due time.',
+  matter_delivered: '[Matter] {matter_id} ("{subject}") was marked delivered by its owner.',
+  matter_note: '[Matter] {matter_id} ("{subject}") has a new note.',
+  matter_report: '[Matter] {matter_id} ("{subject}") closed as {result}. This turn runs in the conversation the matter was created from ({origin}); your reply here goes to the person there.',
+  matters_attached: "This thread is attached to matters: {matters}."
 };
 
 // src/index.ts
-var VERSION = "0.9.2";
+var VERSION = "0.10.0";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
+var MATTER_KEYS = { "matter.due": "matter_due", "matter.delivered": "matter_delivered", "matter.note": "matter_note" };
+var isMatterEvent = (ev) => ev.type.startsWith("matter.");
 var MAILBOX_NAME = /^[A-Za-z0-9._@-]{1,64}$/;
 var clean = (v, max) => typeof v === "string" ? v.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max) : "";
 function chatOf(origin) {
@@ -550,13 +778,15 @@ function whereOf(origin) {
   const i = seg.findIndex((s, n) => n >= 3 && (s === "direct" || s === "group" || s === "channel") && n + 1 < seg.length);
   return i < 0 ? `session ${origin}` : `channel ${seg[2]}, ${seg[i]} chat, target ${seg.slice(i + 1).join(":")}`;
 }
-function prompt(ev) {
-  const sla = SLA_KEYS[ev.type] ?? (isReport(ev) ? "report" : undefined);
+function prompt(ev, withMatters = true) {
+  const sla = SLA_KEYS[ev.type] ?? MATTER_KEYS[ev.type] ?? (isReport(ev) ? ev.type === "matter.done" ? "matter_report" : "report" : undefined);
   if (sla) {
     const origin = typeof ev.origin === "string" && ROUTE.test(ev.origin) ? whereOf(ev.origin) : WAKE.origin_unknown;
     const waiting = (Array.isArray(ev.waiting_on) ? ev.waiting_on : []).filter((n) => typeof n === "string" && MAILBOX_NAME.test(n)).slice(0, 10);
     const vars = {
       thread_id: ev.thread_id,
+      matter_id: clean(ev.matter_id, 12),
+      result: clean(ev.result, 20),
       subject: clean(ev.subject, 120).replaceAll('"', "'"),
       minutes: Number.isSafeInteger(ev.minutes) ? String(ev.minutes) : "?",
       waiting_on: waiting.join(", ") || "unknown",
@@ -565,8 +795,12 @@ function prompt(ev) {
     return WAKE[sla].replace(/\{(\w+)\}/g, (m, k) => vars[k] ?? m);
   }
   const what = ev.type === "thread.assigned" ? WAKE.assigned : WAKE.new;
-  return WAKE.template.replace("{thread_id}", ev.thread_id).replace("{what}", what).replace("{seq}", String(ev.seq)).replace("{external}", "");
+  const mail = WAKE.template.replace("{thread_id}", ev.thread_id).replace("{what}", what).replace("{seq}", String(ev.seq)).replace("{external}", "");
+  const matters = attachedMatters(ev);
+  return withMatters && matters.length ? `${mail}
+${WAKE.matters_attached.replace("{matters}", matters.join(", "))}` : mail;
 }
+var attachedMatters = (ev) => Array.isArray(ev.matters) ? ev.matters.filter((m) => typeof m === "string" && MATTER_ID.test(m)).slice(0, 20) : [];
 function rulesFor(ctx, agents) {
   return ctx.agentId && agents.has(ctx.agentId) ? { appendSystemContext: RULES } : undefined;
 }
@@ -587,38 +821,47 @@ function routeSessionKey(route, agentId) {
   return routeFor(agentId, key) === route && key.length > `agent:${agentId}:`.length ? key : undefined;
 }
 var GONE = /origin is missing|cron run has ended/i;
-function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = false, humanUntil = new Map, answered = new Map) {
+function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = false, humanUntil = new Map, answered = new Map, cardOf = async () => {
+  return;
+}) {
   return async (ev, signal) => {
     if (ev.external) {
       log.info("external mail, not waking (left unread for a person)", { agent: ev.agent, thread: ev.thread_id });
       return "ok";
     }
-    if (!THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) {
-      log.error("dropping event with unexpected thread id or seq", { agent: ev.agent, event: ev.id });
+    const matter = isMatterEvent(ev);
+    const subject = matter ? ev.matter_id ?? "" : ev.thread_id;
+    if (matter ? !MATTER_ID.test(subject) : !THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) {
+      log.error("dropping event with unexpected thread id, matter id or seq", { agent: ev.agent, event: ev.id });
       return "ok";
     }
+    if (ev.type === "matter.done" && !isReport(ev))
+      return "ok";
     const agentId = agentIdOf(ev.agent);
-    const enqueue = async (sessionKey, routed, delivery) => {
+    const card = matter ? await cardOf(ev.agent, subject) : undefined;
+    const text = prompt(ev) + (card ? `
+${card}` : "");
+    const enqueue = async (sessionKey, routed, delivery, body = text) => {
       if (ev.human === true)
         humanUntil.set(sessionKey, Date.now() + HUMAN_MS);
       try {
-        const r = api.runtime.system.enqueueSessionEvent(prompt(ev), {
+        const r = api.runtime.system.enqueueSessionEvent(body, {
           agentId,
           sessionKey,
           ...routed ? {} : { createIfMissing: true },
-          ...isReport(ev) ? { contextKey: `beakdrop:report:${ev.thread_id}` } : {},
+          ...isReport(ev) ? { contextKey: `beakdrop:report:${subject}` } : {},
           ...delivery ? { deliveryContext: delivery } : {}
         });
         const accepted = await r.accepted;
         if (!accepted?.ok) {
           if (routed && GONE.test(String(accepted?.error)))
             return "missing";
-          log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
+          log.warn("turn not accepted", { agent: ev.agent, agentId, thread: subject, error: String(accepted?.error) });
           return "retry";
         }
         if (isReport(ev))
-          log.info("report: turn enqueued", { agent: ev.agent, thread: ev.thread_id, sessionKey });
-        const key = inFlightKey(ev.agent, ev.thread_id);
+          log.info("report: turn enqueued", { agent: ev.agent, thread: subject, sessionKey });
+        const key = inFlightKey(ev.agent, subject);
         inFlight.add(key);
         const settled = r.settled.finally(() => inFlight.delete(key));
         if (wait) {
@@ -630,15 +873,15 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
           const s = await Promise.race([settled.catch(() => ({ status: "failed" })), aborted]);
           if (s?.status !== "failed")
             return "ok";
-          log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id });
+          log.warn("turn failed", { agent: ev.agent, thread: subject });
           return "retry";
         }
-        settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: ev.thread_id }), () => {});
+        settled.then((s) => s?.status === "failed" && log.warn("turn failed", { agent: ev.agent, thread: subject }), () => {});
         return "ok";
       } catch (e) {
         if (routed && GONE.test(String(e)))
           return "missing";
-        log.warn("enqueue failed", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(e) });
+        log.warn("enqueue failed", { agent: ev.agent, agentId, thread: subject, error: String(e) });
         return "retry";
       }
     };
@@ -647,12 +890,12 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
       const main = `agent:${agentId}:main`;
       const chat = ROUTE.test(origin) && origin.startsWith(`agent:${agentId}:`) ? chatOf(origin) : undefined;
       if (!chat && origin !== main) {
-        log.info("report: origin is not a conversation of this agent", { agent: ev.agent, agentId, thread: ev.thread_id, origin: clean(origin, 256) });
+        log.info("report: origin is not a conversation of this agent", { agent: ev.agent, agentId, thread: subject, origin: clean(origin, 256) });
         return "ok";
       }
       const delivered = (ev.delivered_at ?? 0) * 1000;
       if (chat && delivered > 0 && (answered.get(chat.peer) ?? 0) >= delivered) {
-        log.info("report: already answered in the conversation", { agent: ev.agent, thread: ev.thread_id });
+        log.info("report: already answered in the conversation", { agent: ev.agent, thread: subject });
         return "ok";
       }
       for (const key of chat?.kind === "direct" ? [origin, main] : [origin]) {
@@ -660,10 +903,17 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
         if (r !== "missing")
           return r;
       }
-      log.warn("report: conversation not found", { agent: ev.agent, thread: ev.thread_id });
+      log.warn("report: conversation not found", { agent: ev.agent, thread: subject });
       return "ok";
     }
+    if (matter)
+      return await enqueue(`matter:${subject}`, false);
     const routed = routeSessionKey(ev.route, agentId);
+    const attached = attachedMatters(ev);
+    if (!routed && !ev.route && attached.length === 1) {
+      const r = await enqueue(`matter:${attached[0]}`, false, undefined, prompt(ev, false));
+      return r;
+    }
     if (routed) {
       const r = await enqueue(routed, true);
       if (r !== "missing")
@@ -685,15 +935,19 @@ function classFor(agentId, sessionKey, trigger) {
   const openChat = seg.some((s) => s.startsWith("line")) && seg.some((s, i) => s === "group" && seg[i + 1]?.startsWith("m"));
   return !openChat && seg.some((s) => s === "direct" || s === "group" || s === "channel") ? "human" : "normal";
 }
+function matterOf(agentId, sessionKey) {
+  const t = sessionKey.startsWith(`agent:${agentId}:matter:`) ? sessionKey.slice(`agent:${agentId}:matter:`.length) : "";
+  return MATTER_ID.test(t) ? t : undefined;
+}
 function routed(args, tag, send) {
   const { route: _r, route_replace: _rr, class: _c, origin: _o, ...rest } = args;
-  return { ...rest, ...tag.route ? { route: tag.route } : {}, ...send && tag.class ? { class: tag.class } : {}, ...send && tag.origin ? { origin: tag.origin } : {} };
+  return { ...rest, ...tag.route ? { route: tag.route } : {}, ...send && tag.class ? { class: tag.class } : {}, ...send && tag.origin ? { origin: tag.origin } : {}, ...send && tag.matter ? { matter: tag.matter } : {} };
 }
 function withRoute(event, ctx, agents, humanUntil = new Map) {
   if (!ctx.agentId || !agents.has(ctx.agentId))
     return;
   const key = ctx.sessionKey;
-  const tag = key ? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key, ctx.trigger), origin: ROUTE.test(key) ? key : undefined } : {};
+  const tag = key ? { route: routeFor(ctx.agentId, key), class: classFor(ctx.agentId, key, ctx.trigger), origin: ROUTE.test(key) ? key : undefined, matter: matterOf(ctx.agentId, key) } : {};
   const p = event.params;
   if (MAILBOX_TOOL.test(event.toolName))
     return { params: routed(p, tag, event.toolName === "msg__send") };
@@ -719,6 +973,7 @@ function withRoute(event, ctx, agents, humanUntil = new Map) {
           ...msg && tag.route ? { BEAKDROP_ROUTE: tag.route } : {},
           ...msg && tag.class ? { BEAKDROP_CLASS: tag.class } : {},
           ...msg && tag.origin ? { BEAKDROP_ORIGIN: tag.origin } : {},
+          ...msg && tag.matter ? { BEAKDROP_MATTER: tag.matter } : {},
           ...human ? { BEAKDROP_PRIORITY: "human" } : {}
         }
       }
@@ -734,6 +989,30 @@ function noteAnswer(event, ctx, answered, now = Date.now()) {
   const peer = target ? target.replace(/^(channel|group|user|telegram|line):/i, "").toLowerCase() : ctx.sessionKey && chatOf(ctx.sessionKey)?.peer;
   if (peer)
     answered.set(peer, now);
+}
+function matterAsk(event, ctx, agents) {
+  const p = event.params;
+  const matter = ctx.agentId && agents.has(ctx.agentId) && ctx.sessionKey ? matterOf(ctx.agentId, ctx.sessionKey) : undefined;
+  if (!matter || event.toolName !== "message" || (p.action ?? "send") !== "send")
+    return;
+  const target = [p.target, p.to].find((v) => typeof v === "string" && v !== "");
+  const peer = target?.replace(/^((channel|group|user|telegram|line):)+/i, "").toLowerCase();
+  const body = [p.message, p.text, p.content].find((v) => typeof v === "string");
+  return peer ? { matter, peer, text: (body ?? "").split(`
+`)[0].slice(0, 60) } : undefined;
+}
+function saidWhere(ctx, wheres) {
+  const agentId = ctx.sessionKey ? /^agent:([^:]+):/.exec(ctx.sessionKey)?.[1] : undefined;
+  const where = `session:${ctx.sessionKey}`;
+  return agentId && wheres.get(agentId)?.has(where) ? { agentId, where } : undefined;
+}
+async function sessionsOf(api, agentId) {
+  try {
+    const rows = await api.runtime.agent?.session?.listSessionEntriesAsync({ agentId });
+    return rows && new Set(rows.filter((r) => r.entry.delivery?.kind === "external" && r.sessionKey.startsWith(`agent:${agentId}:`) && !/^agent:[^:]+:(main|msg|matter|subagent|cron)(:|$)|:run:/.test(r.sessionKey)).map((r) => r.sessionKey));
+  } catch {
+    return;
+  }
 }
 var validPoll = (v) => v === undefined || typeof v === "number" && Number.isFinite(v) && v >= 0;
 function parseConfig(raw) {
@@ -761,6 +1040,8 @@ function parseConfig(raw) {
     return "perAgent must be a whole number >= 0";
   if (!validPoll(c.perAgentHuman) || !Number.isInteger(c.perAgentHuman ?? 0))
     return "perAgentHuman must be a whole number >= 0";
+  if (c.directoryFile !== undefined && (typeof c.directoryFile !== "string" || !c.directoryFile))
+    return "directoryFile must be a non-empty path";
   return c;
 }
 var fieldsLogger = (l) => {
@@ -776,18 +1057,59 @@ var src_default = {
       return;
     const humanUntil = new Map;
     const answered = new Map;
+    const wheres = new Map;
     const parsed = parseConfig(api.pluginConfig);
     if (typeof parsed !== "string") {
       const agents = new Set(parsed.identities.map((i) => i.agentId ?? i.agent));
+      const tokens = new Map(parsed.identities.map((i) => [i.agentId ?? i.agent, i.token]));
+      const post = (agentId, path, body) => void fetch(`${parsed.url.replace(/\/+$/, "")}${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokens.get(agentId)}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }).catch(() => {});
       api.on("before_tool_call", (event, ctx) => {
         if (ctx.agentId && agents.has(ctx.agentId))
           noteAnswer(event, ctx, answered);
+        const ask = matterAsk(event, ctx, agents);
+        if (ask)
+          post(ctx.agentId, `/api/matters/${ask.matter}/asks`, { peer: ask.peer, text: ask.text });
         return withRoute(event, ctx, agents, humanUntil);
       });
       api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
+      api.on("message_received", (event, ctx) => {
+        const hit = saidWhere(ctx, wheres);
+        if (hit && typeof event.content === "string")
+          post(hit.agentId, "/api/matters/said", { where: hit.where, text: event.content.slice(0, 100) });
+      });
     }
+    api.registerTool((ctx) => {
+      const cfg = parseConfig(api.pluginConfig);
+      const id = typeof cfg === "string" || !ctx.agentId ? undefined : cfg.identities.find((i) => (i.agentId ?? i.agent) === ctx.agentId);
+      if (typeof cfg === "string" || !id)
+        return null;
+      const agentId = ctx.agentId;
+      return MATTER_TOOLS.map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+        async execute(_id, params) {
+          const sessions = Array.isArray(params.waits) ? await sessionsOf(api, agentId) : undefined;
+          const text = await runMatterTool(t.name, params, {
+            url: cfg.url,
+            token: id.token,
+            origin: ctx.sessionKey,
+            originRun: ctx.runId,
+            agents: new Set(cfg.identities.flatMap((i) => [i.agent, i.agentId ?? i.agent])),
+            directoryFile: cfg.directoryFile,
+            sessions
+          });
+          return { content: [{ type: "text", text }] };
+        }
+      }));
+    }, { names: MATTER_TOOLS.map((t) => t.name), promptGuidance: MATTER_GUIDANCE });
     const inFlight = new Set;
     let handle;
+    let refreshTimer;
     api.registerService({
       id: ID,
       apiVersion: 2,
@@ -798,6 +1120,18 @@ var src_default = {
           log.error(`not started: ${cfg}`);
           return;
         }
+        const refresh = async () => {
+          for (const i of cfg.identities) {
+            try {
+              const res = await fetch(`${cfg.url.replace(/\/+$/, "")}/api/matters/wheres`, { headers: { Authorization: `Bearer ${i.token}` } });
+              if (res.ok)
+                wheres.set(i.agentId ?? i.agent, new Set((await res.json()).wheres ?? []));
+            } catch {}
+          }
+        };
+        refresh();
+        refreshTimer = setInterval(refresh, 60000);
+        refreshTimer.unref?.();
         handle = startWake({
           url: cfg.url,
           identities: cfg.identities,
@@ -809,10 +1143,14 @@ var src_default = {
           stateFile: join(ctx.stateDir, "beakdrop", `${ID}.json`),
           maxConcurrent: Number.POSITIVE_INFINITY,
           log,
-          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil, answered)
+          trigger: makeTrigger(api, log, (agent) => cfg.identities.find((i) => i.agent === agent)?.agentId ?? agent, inFlight, (cfg.perAgent ?? 0) > 0, humanUntil, answered, (agent, matter) => {
+            const token = cfg.identities.find((i) => i.agent === agent)?.token;
+            return token ? matterCard({ url: cfg.url, token }, matter) : Promise.resolve(undefined);
+          })
         });
       },
       async stop() {
+        clearInterval(refreshTimer);
         await handle?.stop();
         handle = undefined;
       }
@@ -826,11 +1164,14 @@ export {
   src_default as default,
   inFlightKey,
   makeTrigger,
+  matterAsk,
+  matterOf,
   noteAnswer,
   parseConfig,
   prompt,
   routeFor,
   routeSessionKey,
   rulesFor,
+  saidWhere,
   withRoute
 };

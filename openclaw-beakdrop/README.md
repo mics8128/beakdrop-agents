@@ -43,6 +43,21 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   - After a restart, turns that were running are not started again: OpenClaw resumes them, and the next check wakes
     for what is still unhandled.
   - Cron jobs and chat channels never wait in this queue.
+- **Matters** (0.10.0, protocol 3; needs a server with matters): the agents of `identities` get six tools,
+  `matter_add`, `matter_list`, `matter_get`, `matter_update`, `matter_note` and `matter_close`, which call the
+  mailbox REST API (`/api/matters`) with that agent's token and return the server's text. `matter_add` records the
+  calling session and run as the matter's origin. Waits are checked against the optional `directoryFile`: a name
+  missing from its people table, a person not in the group's member list, or a `session:` that is not one of the
+  agent's conversations is appended to the response as a fact; the call is made anyway.
+  - `matter.due`, `matter.delivered` and `matter.note` events start a turn in session `matter:<T>` (created when
+    missing): a fixed line ([`prompts/wake.md`](../prompts/wake.md)) plus the matter's card. `matter.done` is a report
+    like a human thread's `thread.done`: it runs in the conversation that created the matter.
+  - Mail on a thread attached to exactly one matter, with no route, wakes `matter:<T>`; with several matters it wakes
+    as before and the wake text lists them.
+  - In a `matter:<T>` session the msg CLI gets `BEAKDROP_MATTER=<T>` and the MCP `send` gets `matter`, so the thread
+    is attached to the matter; a `message` tool send records an ASK on the matter; and a message a person writes in a
+    conversation some open matter waits at is recorded as said (the list of those conversations is refreshed every
+    minute).
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
 
 ## Install and update
@@ -85,6 +100,8 @@ openclaw plugins install npm:openclaw-beakdrop@0.9.2 --pin --force --accept-capa
 - `perAgent` (whole number >= 0, default 0 = off): mail turns at once per identity (see One turn at a time). Two
   identities that wake the same agent each have their own limit. Versions before 0.6.0 reject it: remove it before
   downgrading.
+- `directoryFile` (path, optional): Markdown file with a `## 人物` table and `<!-- members:<group id> -->` blocks
+  used for the wait facts above; unset: no such facts.
 - `perAgentHuman` (whole number >= 0, default 0 = off; needs `perAgent`): turns at once per identity for events the
   server marks `human` (human-request threads, including the `thread.sla_warn`, `thread.sla_late` and
   `thread.sla_overdue` reminders). They run in their own pool ahead of other mail, skip the 10 second wait, and

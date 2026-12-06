@@ -1,4 +1,4 @@
-Last updated: 2026-12-04
+Last updated: 2026-12-06
 
 ## template
 [Mailbox] Thread {thread_id} has {what} (seq {seq}{external}).
@@ -31,3 +31,18 @@ Read the whole thread, then answer them in a few sentences: the result, or what 
 
 ## origin_unknown
 not known; say so plainly and use the conversation the person last wrote in
+
+## matter_due
+[Matter] {matter_id} ("{subject}") reached its due time.
+
+## matter_delivered
+[Matter] {matter_id} ("{subject}") was marked delivered by its owner.
+
+## matter_note
+[Matter] {matter_id} ("{subject}") has a new note.
+
+## matter_report
+[Matter] {matter_id} ("{subject}") closed as {result}. This turn runs in the conversation the matter was created from ({origin}); your reply here goes to the person there.
+
+## matters_attached
+This thread is attached to matters: {matters}.

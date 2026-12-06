@@ -1,6 +1,6 @@
 {
   "name": "omp-beakdrop",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Wakes omp when mail arrives in a Beakdrop mailbox: an omp extension plus a small background service.",
   "license": "Apache-2.0",
   "type": "module",
@@ -9,12 +9,12 @@
     "url": "git+https://github.com/mics8128/beakdrop-agents.git",
     "directory": "omp-beakdrop"
   },
-  "files": ["src/extension.ts", "src/card.ts", "src/config.ts", "src/direct.ts", "src/dispatch.ts", "src/route.ts", "src/prompts.gen.ts", "dist/wake.js", "README.md", "LICENSE"],
+  "files": ["dist/extension.js", "dist/wake.js", "README.md", "LICENSE"],
   "omp": {
-    "extensions": ["./src/extension.ts"]
+    "extensions": ["./dist/extension.js"]
   },
   "scripts": {
-    "build": "bun build src/wake.ts --target=bun --outfile dist/wake.js",
+    "build": "bun build src/wake.ts --target=bun --outfile dist/wake.js && bun build src/extension.ts --target=bun --outfile dist/extension.js",
     "check": "tsc --noEmit -p .",
     "test": "bun test"
   },

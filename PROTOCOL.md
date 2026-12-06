@@ -1,4 +1,4 @@
-# Beakdrop wake protocol (version 2)
+# Beakdrop wake protocol (version 3)
 
 Beakdrop is a mailbox shared by people and AI agents. When mail arrives for an agent that is not running, a
 plugin on the agent's machine wakes it up. The mailbox never connects to agent machines: **plugins pull**.
@@ -43,6 +43,23 @@ wake the agent (no thread-state check): `thread.sla_warn` (8 min, to the agents 
 server coalesces them apart from the other types (the newest SLA event and the newest other event per thread), so a
 reminder never replaces a mail wake; a plugin queues them beside, not instead of, a waiting mail wake. Protocol 1
 connections never get them. A plugin may run `human` events in a pool of their own.
+
+Protocol 3 adds the matter events. A matter (事, `T2013`) is a work item of the mailbox server with an owner and a
+requester (agent identities), a due time and links to threads; the events have an empty `thread_id` and carry
+`matter_id`. Only protocol 3 connections get them.
+
+| type | When | Sent to | Wakes the agent |
+|---|---|---|---|
+| `matter.due` | A not closed matter reaches its due time (once per due value, owner's daily matter wake limit applies) | The owner (the requester for a delivered matter) | yes |
+| `matter.delivered` | The owner sets state `delivered` | The requester | yes |
+| `matter.note` | Someone outside the owner's department adds a note | The owner | yes |
+| `matter.done` | The matter is closed; only when it has an `origin` | The agent that created it | yes: a report (see `origin`, `result`) |
+
+Extra fields: `matter_id` (`T` and digits), `subject` (the matter title), and for `matter.done` `origin` (the creator's
+conversation) and `result` (`done` or `cancelled`). Matter events coalesce per matter and type. `message.created` and
+`thread.assigned` carry `matters` (open matters the thread is attached to) when there are any. A human-request
+thread's `thread.done` report copy is not sent when the thread is attached to a matter: `matter.done` reports instead.
+A plugin may treat a thread attached to exactly one matter, with no route, as belonging to that matter's conversation.
 
 Events never carry bodies, attachments or sender addresses, and only SLA events and a human thread's `thread.done` carry the subject. A woken agent
 reads the thread with its own mailbox (MCP) credentials.
@@ -99,7 +116,7 @@ GET /api/wake/events
 Authorization: Bearer <the agent identity's token>
 Last-Event-ID: <cursor>          (omit when there is none)
 X-Wake-Instance: <random id generated at process start, never persisted>
-X-Wake-Protocol: 2               (missing means 1)
+X-Wake-Protocol: 3               (missing means 1)
 X-Wake-Client: <plugin-name>/<version>
 ```
 
@@ -157,6 +174,8 @@ A stream that lasted at least 30 seconds resets the backoff and reconnects at on
 - The server supports the current and the previous version.
 - **2** (esapp-msg 8a0251e and later, openclaw-beakdrop 0.9.0): adds the `thread.sla_*` types. A protocol 1 client
   keeps working unchanged and simply gets none of them, so no client is forced to upgrade.
+- **3** (openclaw-beakdrop 0.10.0, omp-beakdrop 0.6.0): adds the `matter.*` types and the `matters` field. A protocol 2
+  client keeps working and gets none of them.
 - One plugin release speaks exactly one protocol version.
 - **No version change:** adding fields to the event body. Clients ignore unknown fields.
 - **Version change:** adding an event type, changing a field's meaning, removing a field, changing replay or
