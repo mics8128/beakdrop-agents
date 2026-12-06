@@ -8,6 +8,9 @@
   "activation": {
     "onStartup": true
   },
+  "contracts": {
+    "tools": ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"]
+  },
   "configContracts": {
     "secretInputs": {
       "paths": [
