@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, parseConfig, prompt, routeSessionKey, rulesFor, withRoute } from "./index.ts";
+import plugin, { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, matterAsk, noteAnswer, parseConfig, prompt, routeSessionKey, rulesFor, saidWhere, withRoute } from "./index.ts";
 import { RULES } from "./prompts.gen.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
@@ -362,4 +366,240 @@ test("a queued human event marks its session; execs there carry BEAKDROP_PRIORIT
 	const chat = { agentId: "ada", sessionKey: "agent:ada:telegram:default:direct:1" };
 	assert.equal((withRoute({ toolName: "exec", params: { command: "adb" } }, { ...chat, trigger: "user" }, agents, human)?.params.env as Record<string, unknown>).BEAKDROP_PRIORITY, "human");
 	assert.equal(withRoute({ toolName: "exec", params: { command: "adb" } }, { ...chat, trigger: "cron" }, agents, human), undefined);
+});
+
+test("a report runs in the person's conversation with its delivery route, once per answer", async () => {
+	const missing = (o: Opts) => (o.sessionKey === "agent:ada:telegram:default:direct:42" ? { ok: false, error: "Session event origin is missing; start fresh authorized work instead" } : { ok: true });
+	const { api, calls } = fakeApi(async (o) => missing(o));
+	const answered = new Map<string, number>();
+	const trigger = makeTrigger(api, quiet, undefined, undefined, false, undefined, answered);
+	const report = (origin: string, over: Partial<WakeEvent> = {}) =>
+		ev({ type: "thread.done", human: true, origin, subject: "FedEx", delivered_at: 100, ...over });
+
+	// a private chat kept in main: the origin key is refused, main gets the turn with the chat's route
+	assert.equal(await trigger(report("agent:ada:telegram:default:direct:42")), "ok");
+	assert.deepEqual(calls.map((c) => c.opts), [
+		{ agentId: "ada", sessionKey: "agent:ada:telegram:default:direct:42", deliveryContext: { channel: "telegram", to: "42", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ada", sessionKey: "agent:ada:main", deliveryContext: { channel: "telegram", to: "42", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+	]);
+	assert.match(calls[1].text, /Human request closed: thread T01abc \("FedEx"\).*channel telegram, direct chat, target 42/s);
+
+	// a group (topic) session takes it itself; a group never falls back to main
+	calls.length = 0;
+	assert.equal(await trigger(report("agent:ada:telegram:group:-100:topic:7")), "ok");
+	assert.deepEqual(calls.map((c) => (c.opts as Opts & { deliveryContext: unknown }).deliveryContext), [{ channel: "telegram", to: "-100", threadId: "7" }]);
+
+	// already answered there after the delivery (a message-tool send, any session): no turn
+	calls.length = 0;
+	noteAnswer({ toolName: "message", params: { action: "send", channel: "line-personal", target: "group:C9F" } }, { agentId: "ada", sessionKey: "agent:ada:msg:T01abc" }, answered, 100_500);
+	assert.equal(await trigger(report("agent:ada:line-personal:group:c9f")), "ok");
+	assert.equal(await trigger(report("agent:ada:line-personal:group:c9f", { delivered_at: 101 })), "ok");
+	assert.equal(calls.length, 1, "only the report delivered after the answer runs");
+
+	// another agent's conversation, or no chat in the key: nothing
+	calls.length = 0;
+	assert.equal(await trigger(report("agent:bob:telegram:default:direct:42")), "ok");
+	assert.equal(await trigger(report("agent:ada:cron:nightly")), "ok");
+	assert.equal(calls.length, 0);
+});
+
+test("a report from main, a voice chat kept in main, or hostops (mailbox mapped to agent main) gets its turn and one enqueued line", async () => {
+	const voice = "agent:ollie:voice:default:direct:owner";
+	const { api, calls } = fakeApi(async (o) => (o.sessionKey === voice ? { ok: false, error: "Error: Session event origin is missing; start fresh authorized work instead" } : { ok: true }));
+	const lines: string[] = [];
+	const log = { ...quiet, info: (m: string, f?: Record<string, unknown>) => lines.push(`${m} ${JSON.stringify(f)}`) };
+	const trigger = makeTrigger(api, log, (a) => (a === "ollie-hostops" ? "main" : a));
+	const report = (agent: string, origin: string) => ev({ type: "thread.done", agent, human: true, origin, subject: "x", delivered_at: 100 });
+
+	// hostops: its main session is agent:main:main; no chat in the key, so main's own last route answers
+	assert.equal(await trigger(report("ollie-hostops", "agent:main:main")), "ok");
+	// ollie's main session
+	assert.equal(await trigger(report("ollie", "agent:ollie:main")), "ok");
+	// voice: the direct-chat key has no session (dmScope main), main takes it with the voice route
+	assert.equal(await trigger(report("ollie", voice)), "ok");
+	assert.deepEqual(calls.map((c) => c.opts), [
+		{ agentId: "main", sessionKey: "agent:main:main", contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ollie", sessionKey: "agent:ollie:main", contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ollie", sessionKey: voice, deliveryContext: { channel: "voice", to: "owner", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ollie", sessionKey: "agent:ollie:main", deliveryContext: { channel: "voice", to: "owner", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+	]);
+	assert.deepEqual(lines, [
+		'report: turn enqueued {"agent":"ollie-hostops","thread":"T01abc","sessionKey":"agent:main:main"}',
+		'report: turn enqueued {"agent":"ollie","thread":"T01abc","sessionKey":"agent:ollie:main"}',
+		'report: turn enqueued {"agent":"ollie","thread":"T01abc","sessionKey":"agent:ollie:main"}',
+	]);
+
+	// another agent's main is not ours
+	calls.length = 0;
+	assert.equal(await trigger(report("ollie", "agent:main:main")), "ok");
+	assert.equal(calls.length, 0);
+});
+
+test("noteAnswer: a targetless send answers the calling chat; other tools and actions do not count", () => {
+	const answered = new Map<string, number>();
+	noteAnswer({ toolName: "message", params: { message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:line-personal:group:C5" }, answered, 1);
+	noteAnswer({ toolName: "message", params: { action: "react", target: "9" } }, { agentId: "ada" }, answered, 2);
+	noteAnswer({ toolName: "exec", params: { command: "msg send" } }, { agentId: "ada", sessionKey: "agent:ada:line-personal:group:c6" }, answered, 3);
+	assert.deepEqual([...answered], [["c5", 1]]);
+});
+
+// ---- matters ----
+
+const matterEv = (over: Partial<WakeEvent> = {}): WakeEvent => ev({ type: "matter.due", thread_id: "", matter_id: "T2001", seq: 0, subject: "Restock", ...over });
+const card = async (_agent: string, matter: string) => `CARD ${matter}`;
+
+test("matter.due/delivered/note wake session matter:<T> with a fixed line and the card", async () => {
+	const { api, calls } = fakeApi(async () => ({ ok: true }));
+	const trigger = makeTrigger(api, quiet, undefined, undefined, false, undefined, undefined, card);
+	assert.equal(await trigger(matterEv()), "ok");
+	assert.equal(await trigger(matterEv({ type: "matter.delivered" })), "ok");
+	assert.equal(await trigger(matterEv({ type: "matter.note", subject: 'a "b"\nc' })), "ok");
+	assert.deepEqual(calls.map((c) => c.opts), Array(3).fill({ agentId: "ada", sessionKey: "matter:T2001", createIfMissing: true }));
+	assert.equal(calls[0].text, '[Matter] T2001 ("Restock") reached its due time.\nCARD T2001');
+	assert.match(calls[1].text, /was marked delivered by its owner/);
+	assert.match(calls[2].text, /\("a 'b' c"\) has a new note/);
+	// no card: the line alone; a malformed matter id never reaches OpenClaw
+	const bare = fakeApi(async () => ({ ok: true }));
+	await makeTrigger(bare.api, quiet)(matterEv());
+	assert.equal(bare.calls[0].text, '[Matter] T2001 ("Restock") reached its due time.');
+	assert.equal(await makeTrigger(bare.api, quiet)(matterEv({ matter_id: "T1;x" })), "ok");
+	assert.equal(bare.calls.length, 1);
+});
+
+test("matter.done with an origin is a report through the conversation path; without one nothing runs", async () => {
+	const { api, calls } = fakeApi(async () => ({ ok: true }));
+	const trigger = makeTrigger(api, quiet, undefined, undefined, false, undefined, undefined, card);
+	assert.equal(await trigger(matterEv({ type: "matter.done", result: "done", origin: "agent:ada:telegram:group:-100:topic:7" })), "ok");
+	assert.deepEqual(calls[0].opts, { agentId: "ada", sessionKey: "agent:ada:telegram:group:-100:topic:7", contextKey: "beakdrop:report:T2001", deliveryContext: { channel: "telegram", to: "-100", threadId: "7" } });
+	assert.match(calls[0].text, /^\[Matter\] T2001 \("Restock"\) closed as done\..*channel telegram, group chat, target -100:topic:7.*\nCARD T2001$/s);
+	assert.equal(await trigger(matterEv({ type: "matter.done", result: "done" })), "ok");
+	assert.equal(calls.length, 1);
+});
+
+test("mail on a thread attached to one matter (no route) wakes matter:<T>; several matters keep msg:<thread> and list them", async () => {
+	const { api, calls } = fakeApi(async () => ({ ok: true }));
+	const trigger = makeTrigger(api, quiet);
+	await trigger(ev({ matters: ["T2001"] }));
+	assert.deepEqual(calls[0].opts, { agentId: "ada", sessionKey: "matter:T2001", createIfMissing: true });
+	assert.doesNotMatch(calls[0].text, /attached to matters/);
+	await trigger(ev({ matters: ["T2001", "T2020", "bad"] }));
+	assert.deepEqual(calls[1].opts, { agentId: "ada", sessionKey: "msg:T01abc", createIfMissing: true });
+	assert.match(calls[1].text, /\nThis thread is attached to matters: T2001, T2020\.$/);
+	// a route wins over the single matter
+	await trigger(ev({ matters: ["T2001"], route: "openclaw:agent:ada:ops-a" }));
+	assert.equal((calls[2].opts as Opts).sessionKey, "agent:ada:ops-a");
+});
+
+test("in a matter session the msg CLI and MCP send carry the matter; elsewhere nothing is added", () => {
+	const agents = new Set(["ada"]);
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+	const exec = withRoute({ toolName: "exec", params: { command: "msg send x", env: { BEAKDROP_MATTER: "T1" } } }, ctx, agents);
+	assert.equal((exec?.params.env as Record<string, string>).BEAKDROP_MATTER, "T2001");
+	const send = withRoute({ toolName: "msg__send", params: { body: "x", matter: "T9" } }, ctx, agents);
+	assert.equal(send?.params.matter, "T2001");
+	assert.equal(withRoute({ toolName: "msg__read", params: { id: "t" } }, ctx, agents)?.params.matter, undefined);
+	const other = withRoute({ toolName: "msg__send", params: { body: "x" } }, { agentId: "ada", sessionKey: "agent:ada:msg:T01abc" }, agents);
+	assert.equal(other?.params.matter, undefined);
+});
+
+test("matterAsk: only a message-tool send inside a matter session of a served agent", () => {
+	const agents = new Set(["ada"]);
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+	const send = { toolName: "message", params: { action: "send", target: "Line:Group:C9F", message: `${"x".repeat(70)}\nsecond` } };
+	assert.deepEqual(matterAsk(send, ctx, agents), { matter: "T2001", peer: "c9f", text: "x".repeat(60) });
+	assert.equal(matterAsk({ toolName: "message", params: { action: "react", target: "c9f" } }, ctx, agents), undefined);
+	assert.equal(matterAsk(send, { agentId: "ada", sessionKey: "agent:ada:msg:T01abc" }, agents), undefined);
+	assert.equal(matterAsk(send, ctx, new Set(["bob"])), undefined);
+});
+
+test("saidWhere: only a session that is one of the agent's cached wheres", () => {
+	const wheres = new Map([["ada", new Set(["session:agent:ada:line:group:c9f"])]]);
+	assert.deepEqual(saidWhere({ sessionKey: "agent:ada:line:group:c9f" }, wheres), { agentId: "ada", where: "session:agent:ada:line:group:c9f" });
+	assert.equal(saidWhere({ sessionKey: "agent:ada:line:group:other" }, wheres), undefined);
+	assert.equal(saidWhere({ sessionKey: "agent:bob:line:group:c9f" }, wheres), undefined);
+	assert.equal(saidWhere({}, wheres), undefined);
+});
+
+/** A Mailbox that records every request and answers {text}. */
+async function fakeServer(wheres: string[] = []) {
+	const seen: Array<{ method: string; url: string; auth?: string; body: any }> = [];
+	const server = createServer((req, res) => {
+		let raw = "";
+		req.on("data", (c) => (raw += c));
+		req.on("end", () => {
+			seen.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : undefined });
+			res.writeHead(req.url === "/api/matters/wheres" ? 200 : 201, { "Content-Type": "application/json" });
+			res.end(JSON.stringify(req.url === "/api/matters/wheres" ? { wheres } : { text: "SERVER TEXT" }));
+		});
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	return { seen, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => (server.closeAllConnections(), server.close()) };
+}
+
+async function until(cond: () => boolean) {
+	for (let i = 0; i < 300 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+	assert.ok(cond(), "timed out");
+}
+
+/** The plugin registered against a fake API; returns what it registered. */
+function registered(config: unknown) {
+	const hooks: Record<string, (...a: any[]) => any> = {};
+	let factory: ((ctx: any) => any[] | null) | undefined;
+	let service: any;
+	plugin.register({
+		pluginConfig: config,
+		logger: quiet,
+		runtime: { system: { enqueueSessionEvent: () => ({ accepted: Promise.resolve({ ok: true }), settled: new Promise(() => {}) }) } },
+		on: (name: string, h: any) => void (hooks[name] = h),
+		registerTool: (f: any) => void (factory = f),
+		registerService: (s: any) => void (service = s),
+	} as any);
+	return { hooks, tools: (ctx: any) => factory!(ctx), service };
+}
+
+test("matter tools exist only for served agents; a call uses that agent's token and returns the server text with facts, never an error", async () => {
+	const srv = await fakeServer();
+	const dir = join(mkdtempSync(join(tmpdir(), "bd-")), "dir.md");
+	writeFileSync(dir, "## 人物\n| 稱呼 | 真名 |\n|---|---|\n| Ann | Ann Lee |\n");
+	const r = registered({ url: srv.url, directoryFile: dir, identities: [{ agent: "ada", token: "tok-ada" }, { agent: "mail-b", agentId: "bob", token: "tok-bob" }] });
+	assert.equal(r.tools({ agentId: "openchat-x" }), null);
+	assert.equal(r.tools({}), null);
+	const tools = r.tools({ agentId: "bob", sessionKey: "agent:bob:line:group:c9f", runId: "run-1" })!;
+	assert.deepEqual(tools.map((t: any) => t.name), ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"]);
+	for (const t of tools) assert.doesNotMatch(t.description + JSON.stringify(t.parameters), /\b(please|must|should|never|don't|do not|remember)\b|請|不要|記得|應該/i);
+	const add = tools.find((t: any) => t.name === "matter_add");
+	const out = await add.execute("c1", { title: "T", due: "2026-12-07 12:00", next: "n", waits: [{ who: "Terry", where: "note:phone" }, { who: "Ann", where: "note:x" }, { who: "ada", where: "note:y" }] });
+	assert.deepEqual(out.content, [{ type: "text", text: "SERVER TEXT\n「Terry」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：Ann" }]);
+	assert.equal(srv.seen[0].auth, "Bearer tok-bob");
+	assert.deepEqual(srv.seen[0].body.origin, "agent:bob:line:group:c9f");
+	assert.equal(srv.seen[0].body.origin_run, "run-1");
+	const get = await tools.find((t: any) => t.name === "matter_get").execute("c2", { id: "t2001" });
+	assert.equal(get.content[0].text, "SERVER TEXT");
+	assert.equal(srv.seen[1].url, "/api/matters/T2001");
+	srv.close();
+});
+
+test("asks and said are POSTed only from matter sessions and cached wheres", async () => {
+	const srv = await fakeServer(["session:agent:ada:line:group:c9f"]);
+	const r = registered({ url: srv.url, identities: [{ agent: "ada", token: "tok-ada" }] });
+	await r.service.start({ stateDir: mkdtempSync(join(tmpdir(), "bd-")) });
+	try {
+		await until(() => srv.seen.some((x) => x.url === "/api/matters/wheres"));
+		await new Promise((x) => setTimeout(x, 50)); // the cache is filled after the response is read
+		const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi\nthere" } }, ctx);
+		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:main" });
+		r.hooks.message_received({ content: "x".repeat(150) }, { sessionKey: "agent:ada:line:group:c9f" });
+		r.hooks.message_received({ content: "no" }, { sessionKey: "agent:ada:line:group:other" });
+		await until(() => srv.seen.filter((x) => x.method === "POST").length === 2);
+		await new Promise((x) => setTimeout(x, 50));
+		const posts = srv.seen.filter((x) => x.method === "POST");
+		assert.deepEqual(posts.map((x) => [x.url, x.auth, x.body]), [
+			["/api/matters/T2001/asks", "Bearer tok-ada", { peer: "u1", text: "hi" }],
+			["/api/matters/said", "Bearer tok-ada", { where: "session:agent:ada:line:group:c9f", text: "x".repeat(100) }],
+		]);
+	} finally {
+		await r.service.stop();
+		srv.close();
+	}
 });

@@ -63,7 +63,7 @@ test("delivers events split across CRLF chunks, saves cursor, resumes with Last-
 	await until(() => got.length === 2);
 	await h.stop();
 	assert.deepEqual(got.map((e) => [e.id, e.thread_id]), [[1, "T1"], [2, "T2"]]);
-	assert.equal(seen[0]["x-wake-protocol"], "2");
+	assert.equal(seen[0]["x-wake-protocol"], "3");
 	assert.equal(seen[0]["x-wake-client"], "test/0");
 	assert.equal(seen[0].authorization, "Bearer t");
 	assert.equal(seen[0]["last-event-id"], undefined);
@@ -104,6 +104,24 @@ test("no overlap per thread, coalesces waiting runs, thread.done cancels them", 
 	await h.stop();
 	mb.close();
 	assert.deepEqual(got, [1, 4]);
+});
+
+test("a human thread's thread.done with an origin runs once as a report; a plain thread.done does not", async () => {
+	let conn!: ServerResponse;
+	const mb = await fakeMailbox((res, _h, n) => {
+		if (n === 0) conn = res;
+	});
+	const file = join(mkdtempSync(join(tmpdir(), "bd-")), "s.json");
+	const got: WakeEvent[] = [];
+	const h = startWake(opts(mb.url, file, { trigger: async (e) => (got.push(e), "ok") }));
+	await until(() => conn !== undefined);
+	const done = (id: number, thread: string, extra: object) =>
+		`id: ${id}\nevent: thread.done\ndata: ${JSON.stringify({ type: "thread.done", agent: "a", thread_id: thread, seq: id, external: false, ...extra })}\n\n`;
+	conn.write(done(1, "T1", {}) + done(2, "T2", { human: true }) + done(3, "T3", { human: true, origin: "agent:a:telegram:direct:9", delivered_at: 5 }));
+	await until(() => readState(file).identities.a.cursor === 3 && readState(file).identities.a.queue.length === 0);
+	await h.stop();
+	mb.close();
+	assert.deepEqual(got.map((e) => [e.thread_id, e.origin, e.delivered_at]), [["T3", "agent:a:telegram:direct:9", 5]]);
 });
 
 test("retry schedules the next attempt; stop() aborts runs and keeps them queued", async () => {
@@ -271,4 +289,36 @@ test("a person identity (403 on the stream) is not retried and not polled; faile
 	const h2 = startWake(opts("http://127.0.0.1:1", file, { firstPollMs: 10, pollMinutes: 0.0005 }));
 	await new Promise((r) => setTimeout(r, 150));
 	await h2.stop();
+});
+
+test("matter events coalesce per matter and type; matter.done runs only with an origin", async () => {
+	let conn!: ServerResponse;
+	const mb = await fakeMailbox((res, _h, n) => {
+		if (n === 0) conn = res;
+	});
+	const file = join(mkdtempSync(join(tmpdir(), "bd-")), "s.json");
+	const got: number[] = [];
+	const release = Promise.withResolvers<void>();
+	const h = startWake(
+		opts(mb.url, file, {
+			trigger: async (e) => {
+				got.push(e.id);
+				if (e.id === 1) await release.promise;
+				return "ok";
+			},
+		}),
+	);
+	await until(() => conn !== undefined);
+	const ev = (id: number, type: string, matter: string, extra: object = {}) =>
+		`id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ type, agent: "a", thread_id: "", matter_id: matter, seq: 0, external: false, ...extra })}\n\n`;
+	conn.write(ev(1, "matter.due", "T2001"));
+	await until(() => got.length === 1);
+	conn.write(ev(2, "matter.due", "T2001") + ev(3, "matter.due", "T2001") + ev(4, "matter.note", "T2001") + ev(5, "matter.due", "T2002"));
+	conn.write(ev(6, "matter.done", "T2003", { result: "done" }) + ev(7, "matter.done", "T2004", { result: "done", origin: "agent:a:main" }));
+	await until(() => readState(file).identities.a.cursor === 7);
+	release.resolve();
+	await until(() => readState(file).identities.a.queue.length === 0 && got.length === 5);
+	await h.stop();
+	mb.close();
+	assert.deepEqual(got.toSorted((a, b) => a - b), [1, 3, 4, 5, 7]);
 });

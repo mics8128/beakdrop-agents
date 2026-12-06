@@ -7,11 +7,11 @@ import { join } from "node:path";
 import type { WakeEvent } from "../../core/src/index.ts";
 import { Activity, cardPath, liveCards, processStart, taskLine, writeCard, type Card } from "../src/card.ts";
 import { loadConfig, type Config } from "../src/config.ts";
-import { install, listensForMail, routeInput, withRules, type Ctx, type Pi } from "../src/extension.ts";
+import { identityFor, install, listensForMail, routeInput, withRules, type Ctx, type Pi } from "../src/extension.ts";
 import { deliver, requestPrompt, serve, socketPath } from "../src/direct.ts";
 import { parseChoice } from "../src/dispatch.ts";
 import { RULES } from "../src/prompts.gen.ts";
-import { routeSessionId, wakePrompt } from "../src/route.ts";
+import { matterPrompt, routeSessionId, wakePrompt } from "../src/route.ts";
 import { conversation, makeTrigger, plan, runOmp } from "../src/run.ts";
 import { plist, serviceRuntime, systemdUnit, versionChanged } from "../src/wake.ts";
 
@@ -74,6 +74,10 @@ describe("extension", () => {
 	test("send gets a route but never route_replace", () => {
 		expect(routeInput({ toolName: "mcp__msg_send", input: { to: "a" } }, ctx, ["msg"], true)).toEqual({ input: { to: "a", route: `omp:${SID}` } });
 	});
+	test("in a matter run (BEAKDROP_MATTER) sends carry the matter; reads do not", () => {
+		expect(routeInput({ toolName: "mcp__msg_send", input: { to: "a", matter: "T9" } }, ctx, ["msg"], true, undefined, "T2001")).toEqual({ input: { to: "a", matter: "T2001", route: `omp:${SID}` } });
+		expect(routeInput({ toolName: "mcp__msg_read", input: { id: "t1" } }, ctx, ["msg"], true, undefined, "T2001")).toEqual({ input: { id: "t1", route: `omp:${SID}`, route_replace: true } });
+	});
 	test("subagents send no route; other tools untouched", () => {
 		const call = { toolName: "mcp__msg_read", input: { id: "t1", route: "omp:evil" } };
 		expect(routeInput(call, { ...ctx, agent: { kind: "sub" } }, ["msg"], true)).toEqual({ input: { id: "t1" } });
@@ -119,6 +123,7 @@ describe("plan", () => {
 	const c = cfg();
 	const id = c.identities[0]!;
 	const mailbox = ["mcp__msg_inbox", "mcp__msg_read", "mcp__msg_send", "mcp__msg_done", "mcp__msg_wait"];
+	const matter = ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"];
 	const allowed = (argv: string[]) => {
 		const o = JSON.parse(readFileSync(argv[argv.indexOf("--config") + 1]!, "utf8"));
 		expect(o.tools.approvalMode).toBe("always-ask");
@@ -132,7 +137,7 @@ describe("plan", () => {
 		expect(p.resumed).toBe(true);
 		expect(p.cwd).toBe(join(work, "repo"));
 		expect(p.argv).toContain("--resume");
-		expect(allowed(p.argv)).toEqual([...mailbox, "read", "grep"]);
+		expect(allowed(p.argv)).toEqual([...mailbox, "read", "grep", ...matter]);
 		expect(conversation(ev({ route: `omp:${SID}` }))).toBe(`omp:${SID}`);
 	});
 	test("external mail never resumes and gets only the mailbox tools", () => {
@@ -336,7 +341,8 @@ describe("extension socket lifecycle", () => {
 		const pi = {
 			on: (name: string, h: (e: unknown, ctx: Ctx) => unknown) => void handlers.set(name, h),
 			sendUserMessage: (text: string, options?: unknown) => void sent.push({ text, options }),
-		} as unknown as Pi; // test double: only on() and sendUserMessage() are used
+			registerTool: () => {},
+		} as unknown as Pi; // test double: only on(), sendUserMessage() and registerTool() are used
 		return { pi, sent, fire: (name: string, ctx: Ctx, e: unknown = {}) => handlers.get(name)!(e, ctx) };
 	};
 	const ctx = (sid: string, over: Partial<Ctx> = {}): Ctx => ({ sessionManager: { getSessionId: () => sid }, mode: "tui", isIdle: () => true, ...over });
@@ -566,5 +572,62 @@ describe("dispatch", () => {
 			expect(sent).toEqual([]);
 			expect(existsSync(ranFile)).toBe(true);
 		}
+	});
+});
+
+describe("matters", () => {
+	const work = join(dir, "work");
+	const mev = (over: Partial<WakeEvent> = {}): WakeEvent => ev({ type: "matter.due", thread_id: "", matter_id: "T2001", seq: 0, subject: 'Re"stock', ...over });
+	test("fixed prompt lines; odd matter ids and other types give none", () => {
+		expect(matterPrompt(mev())).toBe(`[Matter] T2001 ("Re'stock") reached its due time.`);
+		expect(matterPrompt(mev({ type: "matter.done", result: "done", origin: `omp:${SID}` }))).toMatch(/closed as done\..*\(omp:01a221d8/);
+		expect(matterPrompt(mev({ matter_id: "T1;x" }))).toBeUndefined();
+		expect(matterPrompt(mev({ type: "message.created" }))).toBeUndefined();
+	});
+	test("conversation key is the matter; identityFor picks by roots, else the only identity", () => {
+		expect(conversation(mev())).toBe("T2001");
+		const two = cfg({ identities: [...cfg().identities, { agent: "b", token: "u", mcpServer: "msg", roots: ["/elsewhere"], tools: { internal: [], external: [] } }] });
+		expect(identityFor(two, join(work, "repo")).agent).toBe("helper");
+		expect(identityFor(two, "/elsewhere/x").agent).toBe("b");
+		expect(() => identityFor(two, "/nowhere")).toThrow();
+		expect(identityFor(cfg(), "/nowhere").agent).toBe("helper");
+	});
+	test("external mail gets no matter tools", () => {
+		const p = plan(cfg(), cfg().identities[0]!, ev({ external: true }), silent)!;
+		const o = JSON.parse(readFileSync(p.argv[p.argv.indexOf("--config") + 1]!, "utf8"));
+		expect(Object.keys(o.tools.approval).some(k => k.startsWith("matter_"))).toBe(false);
+	});
+	test("matter.due starts a new run with line + card and BEAKDROP_MATTER; matter.done resumes its origin; done without origin runs nothing", async () => {
+		const server = Bun.serve({ port: 0, fetch: req => (new URL(req.url).pathname === "/api/matters/T2001" && req.headers.get("authorization") === "Bearer t" ? Response.json({ text: "CARD T2001" }) : new Response("no", { status: 404 })) });
+		const out = join(dir, "matter-out.txt");
+		const fake = join(dir, "fake-matter-omp");
+		writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "\${BEAKDROP_MATTER-unset}" "$@" > ${out}\n`, { mode: 0o755 });
+		const c = cfg({ omp: fake, url: `http://127.0.0.1:${server.port}` });
+		try {
+			mkdirSync(join(work, "repo"), { recursive: true });
+			const trigger = makeTrigger(c, silent);
+			const signal = new AbortController().signal;
+			expect(await trigger(mev(), signal)).toBe("ok");
+			let lines = readFileSync(out, "utf8").trim().split("\n");
+			expect(lines[0]).toBe("T2001");
+			expect(lines.slice(-2).join("\n")).toBe(`[Matter] T2001 ("Re'stock") reached its due time.\nCARD T2001`);
+			expect(lines).not.toContain("--resume");
+			session(join(work, "repo"));
+			expect(await trigger(mev({ type: "matter.done", result: "done", origin: `omp:${SID}` }), signal)).toBe("ok");
+			lines = readFileSync(out, "utf8").trim().split("\n");
+			expect(lines[0]).toBe("unset");
+			expect(lines).toContain("--resume");
+			expect(lines.join("\n")).toMatch(/closed as done/);
+			writeFileSync(out, "untouched");
+			expect(await trigger(mev({ type: "matter.done", result: "done" }), signal)).toBe("ok");
+			expect(readFileSync(out, "utf8")).toBe("untouched");
+		} finally {
+			server.stop(true);
+		}
+	});
+	test("the matter tools are registered and call the server as the identity of the session's directory", async () => {
+		const tools: any[] = [];
+		install({ on() {}, sendUserMessage() {}, registerTool: (t: unknown) => void tools.push(t) } as unknown as Pi, join(dir, "socks-m"), join(dir, "cards-m"));
+		expect(tools.map(t => t.name)).toEqual(["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"]);
 	});
 });

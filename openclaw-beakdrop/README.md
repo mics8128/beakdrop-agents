@@ -43,6 +43,21 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   - After a restart, turns that were running are not started again: OpenClaw resumes them, and the next check wakes
     for what is still unhandled.
   - Cron jobs and chat channels never wait in this queue.
+- **Matters** (0.10.0, protocol 3; needs a server with matters): the agents of `identities` get six tools,
+  `matter_add`, `matter_list`, `matter_get`, `matter_update`, `matter_note` and `matter_close`, which call the
+  mailbox REST API (`/api/matters`) with that agent's token and return the server's text. `matter_add` records the
+  calling session and run as the matter's origin. Waits are checked against the optional `directoryFile`: a name
+  missing from its people table, a person not in the group's member list, or a `session:` that is not one of the
+  agent's conversations is appended to the response as a fact; the call is made anyway.
+  - `matter.due`, `matter.delivered` and `matter.note` events start a turn in session `matter:<T>` (created when
+    missing): a fixed line ([`prompts/wake.md`](../prompts/wake.md)) plus the matter's card. `matter.done` is a report
+    like a human thread's `thread.done`: it runs in the conversation that created the matter.
+  - Mail on a thread attached to exactly one matter, with no route, wakes `matter:<T>`; with several matters it wakes
+    as before and the wake text lists them.
+  - In a `matter:<T>` session the msg CLI gets `BEAKDROP_MATTER=<T>` and the MCP `send` gets `matter`, so the thread
+    is attached to the matter; a `message` tool send records an ASK on the matter; and a message a person writes in a
+    conversation some open matter waits at is recorded as said (the list of those conversations is refreshed every
+    minute).
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
 
 ## Install and update
@@ -50,7 +65,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.9.0 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.9.2 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
@@ -85,6 +100,8 @@ openclaw plugins install npm:openclaw-beakdrop@0.9.0 --pin --force --accept-capa
 - `perAgent` (whole number >= 0, default 0 = off): mail turns at once per identity (see One turn at a time). Two
   identities that wake the same agent each have their own limit. Versions before 0.6.0 reject it: remove it before
   downgrading.
+- `directoryFile` (path, optional): Markdown file with a `## 人物` table and `<!-- members:<group id> -->` blocks
+  used for the wait facts above; unset: no such facts.
 - `perAgentHuman` (whole number >= 0, default 0 = off; needs `perAgent`): turns at once per identity for events the
   server marks `human` (human-request threads, including the `thread.sla_warn`, `thread.sla_late` and
   `thread.sla_overdue` reminders). They run in their own pool ahead of other mail, skip the 10 second wait, and
@@ -92,6 +109,12 @@ openclaw plugins install npm:openclaw-beakdrop@0.9.0 --pin --force --accept-capa
 - **Priority marker**: an `exec` in a session whose turn was queued for a `human` event (for 30 minutes) gets
   `BEAKDROP_PRIORITY=human` in its environment, so a `msg` CLI send there can pass it on. A `BEAKDROP_PRIORITY` the
   model sets itself is always removed.
+- **Report** (0.9.1): when a human-request thread this agent started is closed, the server sends it a `thread.done`
+  with the person's conversation (`origin`). The plugin starts one turn in that conversation (the chat's own session,
+  or `main` for a private chat kept there) with the chat as the reply route, so the agent answers the person there.
+  It is skipped when the agent already sent a message to that chat after the delivery. Since 0.9.2 an origin that is
+  `main` itself also gets the turn (answered on main's own last route), and each turn OpenClaw takes logs
+  `report: turn enqueued` with agent, thread and session key.
 - `token` is that identity's mailbox token; use a SecretRef.
 - The agent also needs the mailbox MCP server configured as `msg`.
 - A token that cannot be resolved stops only this plugin (logged as `not started`), not the Gateway.

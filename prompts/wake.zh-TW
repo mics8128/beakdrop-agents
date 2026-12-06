@@ -1,6 +1,6 @@
 用途：僅供人類複查，非 agent 使用
-同步自：wake.md 的 Last updated 日期 2026-12-04
-翻譯日期：2026-12-04
+同步自：wake.md 的 Last updated 日期 2026-12-06
+翻譯日期：2026-12-06
 
 ## template
 [Mailbox] 信串 {thread_id} 有{what}（seq {seq}{external}）。
@@ -27,5 +27,24 @@
 [Mailbox] 真人請求：信串 {thread_id}（「{subject}」）已開 {minutes} 分鐘，等待 {waiting_on}。
 現在用 Telegram 私訊你的主人，一則訊息帶上這些事實。你不在這個信串內，也讀不到它。
 
+## report
+[Mailbox] 真人請求已結案：信串 {thread_id}（「{subject}」）已 done。這一回合在提出請求的原對話（{origin}）裡執行；你在這裡的回覆會送到提問的人。
+先讀完整個信串，再用幾句話回覆對方：結果，或對方還需要做什麼。不要寄信、不要標 done：信串已經結案。
+
 ## origin_unknown
 不明；直白說明，並用對方最近說話的對話
+
+## matter_due
+[Matter] {matter_id}（「{subject}」）到期了。
+
+## matter_delivered
+[Matter] {matter_id}（「{subject}」）被負責人標為已交付。
+
+## matter_note
+[Matter] {matter_id}（「{subject}」）有一則新紀錄。
+
+## matter_report
+[Matter] {matter_id}（「{subject}」）已結案：{result}。這一回合在建立這件事的原對話（{origin}）裡執行；你在這裡的回覆會送到那邊的人。
+
+## matters_attached
+這個信串掛在這些事：{matters}。

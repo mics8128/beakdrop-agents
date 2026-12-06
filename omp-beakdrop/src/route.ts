@@ -16,6 +16,19 @@ export function mcpTool(server: string, tool: string): string {
 	return `mcp__${server}_${tool}`;
 }
 
+const MATTER_KEYS = { "matter.due": "matter_due", "matter.delivered": "matter_delivered", "matter.note": "matter_note", "matter.done": "matter_report" } as const;
+/** Server fields go into a prompt as data: control characters become spaces, length is capped. */
+const clean = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
+
+/** Fixed line for a matter.* event (prompts/wake.md); the matter's card follows it. Undefined for an odd matter id. */
+export function matterPrompt(ev: { type: string; matter_id?: string; subject?: string; result?: string; origin?: string }): string | undefined {
+	const key = MATTER_KEYS[ev.type as keyof typeof MATTER_KEYS];
+	if (!key || !/^T[0-9]{1,9}$/.test(ev.matter_id ?? "")) return undefined;
+	const vars: Record<string, string> = { matter_id: ev.matter_id!, subject: clean(ev.subject, 120).replaceAll('"', "'"), result: clean(ev.result, 20), origin: clean(ev.origin, 256) };
+	// One pass: a value containing "{x}" or "$&" is never expanded again.
+	return WAKE[key].replace(/\{(\w+)\}/g, (m, k) => vars[k] ?? m);
+}
+
 const THREAD_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Fixed prompt (prompts/wake.md); only ids and numbers are substituted. Undefined for odd ids. */

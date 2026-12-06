@@ -1,6 +1,8 @@
 // omp extension: attaches this conversation's route to mailbox read (and send, if the server offers it).
 // The value the model supplied is always replaced. Runs started by the wake service (BEAKDROP_WAKE=1) also send
 // route_replace on read, so a forked or newly started conversation takes the thread over.
+// It registers the six matter_* tools (core/src/matter.ts) and, in a wake run for a matter (BEAKDROP_MATTER), adds the
+// matter to mailbox sends.
 // It appends the Mailbox rules (prompts/rules.md) to the system prompt of every turn.
 // In an interactive (TUI) main session it also listens on the session's socket, so the wake service can deliver mail
 // straight into the open conversation (direct.ts), and keeps the session's status card (card.ts) for the dispatcher:
@@ -9,11 +11,14 @@
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { Config, Identity } from "./config.ts";
 import { Activity, CARD_DIR, processStart, removeCard, taskLine, writeCard } from "./card.ts";
-import { mailboxServers } from "./config.ts";
+import { MATTER_ID, MATTER_TOOLS, runMatterTool } from "../../core/src/matter.ts";
+import { loadConfig, mailboxServers } from "./config.ts";
 import { serve, type Delivery } from "./direct.ts";
 import { RULES } from "./prompts.gen.ts";
 import { mcpTool } from "./route.ts";
+import { underRoots } from "./run.ts";
 
 // Minimal shape of omp's ExtensionAPI used here; omp provides the real object at load time.
 interface ToolCallEvent {
@@ -33,6 +38,14 @@ export interface Pi {
 	on(event: SessionEvent | "turn_end", handler: (event: unknown, ctx: Ctx) => Promise<unknown> | unknown): void;
 	on(event: "before_agent_start", handler: (event: { systemPrompt: string[] }) => { systemPrompt: string[] }): void;
 	sendUserMessage(text: string, options?: { deliverAs?: "followUp" }): void;
+	registerTool(tool: OmpTool): void;
+}
+export interface OmpTool {
+	name: string;
+	label: string;
+	description: string;
+	parameters: object;
+	execute(id: string, params: Record<string, unknown>, signal: unknown, onUpdate: unknown, ctx: Ctx): Promise<{ content: Array<{ type: "text"; text: string }>; details: object }>;
 }
 
 /** The system prompt with the Mailbox rules appended once (handlers may see a prompt that already has them). */
@@ -46,10 +59,12 @@ export function routeInput(
 	servers: string[],
 	wake: boolean,
 	claimed?: Set<string>,
+	matter?: string,
 ): { input: Record<string, unknown> } | undefined {
 	const server = servers.find(s => event.toolName === mcpTool(s, "read") || event.toolName === mcpTool(s, "send"));
 	if (server === undefined) return undefined;
 	const { route: _r, route_replace: _rr, ...input } = event.input;
+	if (matter && event.toolName === mcpTool(server, "send")) input.matter = matter;
 	// A subagent's session is not a conversation the service can resume: send no route from it.
 	if (ctx.agent?.kind === "sub") return { input };
 	input.route = `omp:${ctx.sessionManager.getSessionId()}`;
@@ -105,13 +120,40 @@ export default function beakdrop(pi: Pi): void {
 	install(pi);
 }
 
+/** The identity whose roots contain `cwd`, else the only one; the matter tools call the server as that identity. */
+export function identityFor(cfg: Config, cwd: string): Identity {
+	const id = cfg.identities.find(i => underRoots(cwd, i.roots)) ?? (cfg.identities.length === 1 ? cfg.identities[0] : undefined);
+	if (!id) throw new Error(`no identity of the config has ${cwd} under its roots`);
+	return id;
+}
+
 export function install(pi: Pi, socketDir?: string, cardDir = CARD_DIR): void {
 	const servers = mailboxServers();
 	const wake = process.env.BEAKDROP_WAKE === "1";
+	const matter = wake && MATTER_ID.test(process.env.BEAKDROP_MATTER ?? "") ? process.env.BEAKDROP_MATTER : undefined;
+	for (const t of MATTER_TOOLS) {
+		pi.registerTool({
+			label: "Matter",
+			...t,
+			async execute(_id, params, _signal, _update, ctx) {
+				const cfg = loadConfig();
+				const id = identityFor(cfg, ctx.cwd ?? ctx.sessionManager.getCwd?.() ?? process.cwd());
+				const text = await runMatterTool(t.name, params, {
+					url: cfg.url,
+					token: id.token,
+					// A subagent's session is not a conversation the service can resume: no origin from it.
+					...(ctx.agent?.kind === "sub" ? {} : { origin: `omp:${ctx.sessionManager.getSessionId()}` }),
+					agents: new Set(cfg.identities.map(i => i.agent)),
+					directoryFile: cfg.directoryFile,
+				});
+				return { content: [{ type: "text", text }], details: {} };
+			},
+		});
+	}
 	const claimed = new Set<string>();
 	pi.on("tool_call", (event, ctx) => {
 		open?.activity.note(event.toolName, event.input);
-		return routeInput(event, ctx, servers, wake, claimed);
+		return routeInput(event, ctx, servers, wake, claimed, matter);
 	});
 	pi.on("before_agent_start", (event) => withRules(event.systemPrompt));
 

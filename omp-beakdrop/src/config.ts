@@ -35,6 +35,8 @@ export interface Config {
 	maxTime: number;
 	/** Minutes between unread-mail checks per identity (core default 30); 0 = off. */
 	pollMinutes?: number;
+	/** Markdown file with the people table and group members; matter waits are checked against it (facts only). */
+	directoryFile?: string;
 }
 
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -114,6 +116,7 @@ export function loadConfig(file = CONFIG_FILE): Config {
 		maxConcurrent: num(raw.maxConcurrent, 2, "maxConcurrent"),
 		maxTime: num(raw.maxTime, 1800, "maxTime"),
 		pollMinutes: poll(raw.pollMinutes, "pollMinutes"),
+		...(raw.directoryFile === undefined ? {} : { directoryFile: path(raw.directoryFile, "", "directoryFile") }),
 	};
 }
 

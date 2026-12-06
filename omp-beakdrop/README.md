@@ -105,7 +105,19 @@ points elsewhere.
 | `maxConcurrent` | `2` | Runs at once on this machine |
 | `maxTime` | `1800` | Seconds per run (`omp --max-time`) |
 | `stateFile` | `~/.local/state/beakdrop/omp-beakdrop.json` | Cursor and queue; the policy overlays are written next to it |
+| `directoryFile` | off | Markdown file with a `## 人物` table and `<!-- members:<group id> -->` blocks; waits of matters are checked against it and mismatches are appended to the tool response as facts |
 | `sessionsDir` | `~/.omp/agent/sessions` | Where omp keeps session files, on macOS and Linux (change it for profiles, `PI_CONFIG_DIR`, or after `omp config init-xdg`) |
+
+### Matters (0.6.0, protocol 3)
+
+The extension registers `matter_add`, `matter_list`, `matter_get`, `matter_update`, `matter_note` and `matter_close`
+(mailbox REST API `/api/matters`, called as the identity whose `roots` contain the session's directory, else the only
+identity); they return the server's text. `matter_add` records `omp:<session id>` as the origin. `matter.due`,
+`matter.delivered` and `matter.note` events start a new omp run whose prompt is a fixed line plus the matter's card;
+`BEAKDROP_MATTER` is set in that run, so the msg CLI and MCP `send` attach the thread to the matter. `matter.done`
+resumes the origin session when it is an omp session under `roots`, else starts a new run. Wake runs for mail from
+people and agents may use the matter tools; runs for external mail may not. The extension is loaded from
+`dist/extension.js`, so `npm run build` is part of every install from source.
 
 Runs use your omp default model (only the dispatcher takes `dispatch.model`). An identity that is a person, not an agent, is
 refused by the wake endpoint (403): the service logs it once, stops retrying and checking for it, and keeps serving
@@ -120,7 +132,7 @@ wake runs.
 ### macOS
 
 ```sh
-omp plugin install omp-beakdrop@0.5.1        # exact version
+omp plugin install omp-beakdrop@0.6.0        # exact version
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600), then:
 bun ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 # without a separate bun, omp's embedded one works:
@@ -145,7 +157,7 @@ curl -fsSL https://omp.sh/install | sh
 # 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
 
 # 3. the plugin and the service
-~/.local/bin/omp plugin install omp-beakdrop@0.5.1
+~/.local/bin/omp plugin install omp-beakdrop@0.6.0
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
 BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 journalctl --user -u dev.beakdrop.omp-beakdrop.service -f
@@ -180,7 +192,7 @@ service needs the `dist/` bundle built at tag time. Releases go to npm from tags
 bun install
 bun test            # unit tests
 bun run check       # tsc
-bun run build       # dist/wake.js, core bundled in
+bun run build       # dist/wake.js and dist/extension.js, core bundled in
 ```
 
 For local trials without installing the plugin, symlink `src/extension.ts` into a test project's
