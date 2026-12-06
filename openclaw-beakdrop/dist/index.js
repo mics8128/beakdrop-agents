@@ -527,7 +527,7 @@ Read the whole thread, then answer them in a few sentences: the result, or what 
 };
 
 // src/index.ts
-var VERSION = "0.9.1";
+var VERSION = "0.9.2";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
@@ -606,7 +606,8 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
           agentId,
           sessionKey,
           ...routed ? {} : { createIfMissing: true },
-          ...delivery ? { deliveryContext: delivery, contextKey: `beakdrop:report:${ev.thread_id}` } : {}
+          ...isReport(ev) ? { contextKey: `beakdrop:report:${ev.thread_id}` } : {},
+          ...delivery ? { deliveryContext: delivery } : {}
         });
         const accepted = await r.accepted;
         if (!accepted?.ok) {
@@ -615,6 +616,8 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
           log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
           return "retry";
         }
+        if (isReport(ev))
+          log.info("report: turn enqueued", { agent: ev.agent, thread: ev.thread_id, sessionKey });
         const key = inFlightKey(ev.agent, ev.thread_id);
         inFlight.add(key);
         const settled = r.settled.finally(() => inFlight.delete(key));
@@ -641,18 +644,19 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
     };
     if (isReport(ev)) {
       const origin = ev.origin;
+      const main = `agent:${agentId}:main`;
       const chat = ROUTE.test(origin) && origin.startsWith(`agent:${agentId}:`) ? chatOf(origin) : undefined;
-      if (!chat) {
-        log.info("report: origin is not a conversation of this agent", { agent: ev.agent, thread: ev.thread_id });
+      if (!chat && origin !== main) {
+        log.info("report: origin is not a conversation of this agent", { agent: ev.agent, agentId, thread: ev.thread_id, origin: clean(origin, 256) });
         return "ok";
       }
       const delivered = (ev.delivered_at ?? 0) * 1000;
-      if (delivered > 0 && (answered.get(chat.peer) ?? 0) >= delivered) {
+      if (chat && delivered > 0 && (answered.get(chat.peer) ?? 0) >= delivered) {
         log.info("report: already answered in the conversation", { agent: ev.agent, thread: ev.thread_id });
         return "ok";
       }
-      for (const key of chat.kind === "direct" ? [origin, `agent:${agentId}:main`] : [origin]) {
-        const r = await enqueue(key, true, chat.delivery);
+      for (const key of chat?.kind === "direct" ? [origin, main] : [origin]) {
+        const r = await enqueue(key, true, chat?.delivery);
         if (r !== "missing")
           return r;
       }

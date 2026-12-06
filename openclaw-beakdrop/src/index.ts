@@ -12,7 +12,7 @@ import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, isRep
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.9.1";
+export const VERSION = "0.9.2";
 const ID = "openclaw-beakdrop";
 
 /** Where OpenClaw sends a session event's reply (a channel route target). */
@@ -189,7 +189,8 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 					agentId,
 					sessionKey,
 					...(routed ? {} : { createIfMissing: true as const }),
-					...(delivery ? { deliveryContext: delivery, contextKey: `beakdrop:report:${ev.thread_id}` } : {}),
+					...(isReport(ev) ? { contextKey: `beakdrop:report:${ev.thread_id}` } : {}),
+					...(delivery ? { deliveryContext: delivery } : {}),
 				});
 				const accepted = await r.accepted;
 				if (!accepted?.ok) {
@@ -197,6 +198,8 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 					log.warn("turn not accepted", { agent: ev.agent, agentId, thread: ev.thread_id, error: String(accepted?.error) });
 					return "retry";
 				}
+				// fast-path-report counts these lines (autoReported): one per report turn OpenClaw took.
+				if (isReport(ev)) log.info("report: turn enqueued", { agent: ev.agent, thread: ev.thread_id, sessionKey });
 				const key = inFlightKey(ev.agent, ev.thread_id);
 				inFlight.add(key);
 				const settled = r.settled.finally(() => inFlight.delete(key));
@@ -224,20 +227,22 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 			}
 		};
 		if (isReport(ev)) {
-			// The person's conversation (FAST-PATH-DESIGN): the origin session, or main for a private chat kept there.
+			// The person's conversation (FAST-PATH-DESIGN): the origin session, or main for a private chat kept there
+			// (dmScope main, e.g. voice). Main itself is a conversation too: its turn answers on main's own last route.
 			const origin = ev.origin as string;
+			const main = `agent:${agentId}:main`;
 			const chat = ROUTE.test(origin) && origin.startsWith(`agent:${agentId}:`) ? chatOf(origin) : undefined;
-			if (!chat) {
-				log.info("report: origin is not a conversation of this agent", { agent: ev.agent, thread: ev.thread_id });
+			if (!chat && origin !== main) {
+				log.info("report: origin is not a conversation of this agent", { agent: ev.agent, agentId, thread: ev.thread_id, origin: clean(origin, 256) });
 				return "ok";
 			}
 			const delivered = (ev.delivered_at ?? 0) * 1000;
-			if (delivered > 0 && (answered.get(chat.peer) ?? 0) >= delivered) {
+			if (chat && delivered > 0 && (answered.get(chat.peer) ?? 0) >= delivered) {
 				log.info("report: already answered in the conversation", { agent: ev.agent, thread: ev.thread_id });
 				return "ok";
 			}
-			for (const key of chat.kind === "direct" ? [origin, `agent:${agentId}:main`] : [origin]) {
-				const r = await enqueue(key, true, chat.delivery);
+			for (const key of chat?.kind === "direct" ? [origin, main] : [origin]) {
+				const r = await enqueue(key, true, chat?.delivery);
 				if (r !== "missing") return r;
 			}
 			log.warn("report: conversation not found", { agent: ev.agent, thread: ev.thread_id });

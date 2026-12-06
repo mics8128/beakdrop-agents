@@ -50,7 +50,7 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 Install an exact version; the same command updates a running Gateway:
 
 ```sh
-openclaw plugins install npm:openclaw-beakdrop@0.9.1 --pin --force --accept-capabilities
+openclaw plugins install npm:openclaw-beakdrop@0.9.2 --pin --force --accept-capabilities
 ```
 
 `openclaw plugins update` only runs while the Gateway is stopped, so it is not used.
@@ -95,7 +95,9 @@ openclaw plugins install npm:openclaw-beakdrop@0.9.1 --pin --force --accept-capa
 - **Report** (0.9.1): when a human-request thread this agent started is closed, the server sends it a `thread.done`
   with the person's conversation (`origin`). The plugin starts one turn in that conversation (the chat's own session,
   or `main` for a private chat kept there) with the chat as the reply route, so the agent answers the person there.
-  It is skipped when the agent already sent a message to that chat after the delivery.
+  It is skipped when the agent already sent a message to that chat after the delivery. Since 0.9.2 an origin that is
+  `main` itself also gets the turn (answered on main's own last route), and each turn OpenClaw takes logs
+  `report: turn enqueued` with agent, thread and session key.
 - `token` is that identity's mailbox token; use a SecretRef.
 - The agent also needs the mailbox MCP server configured as `msg`.
 - A token that cannot be resolved stops only this plugin (logged as `not started`), not the Gateway.

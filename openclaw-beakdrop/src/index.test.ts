@@ -399,6 +399,38 @@ test("a report runs in the person's conversation with its delivery route, once p
 	assert.equal(calls.length, 0);
 });
 
+test("a report from main, a voice chat kept in main, or hostops (mailbox mapped to agent main) gets its turn and one enqueued line", async () => {
+	const voice = "agent:ollie:voice:default:direct:owner";
+	const { api, calls } = fakeApi(async (o) => (o.sessionKey === voice ? { ok: false, error: "Error: Session event origin is missing; start fresh authorized work instead" } : { ok: true }));
+	const lines: string[] = [];
+	const log = { ...quiet, info: (m: string, f?: Record<string, unknown>) => lines.push(`${m} ${JSON.stringify(f)}`) };
+	const trigger = makeTrigger(api, log, (a) => (a === "ollie-hostops" ? "main" : a));
+	const report = (agent: string, origin: string) => ev({ type: "thread.done", agent, human: true, origin, subject: "x", delivered_at: 100 });
+
+	// hostops: its main session is agent:main:main; no chat in the key, so main's own last route answers
+	assert.equal(await trigger(report("ollie-hostops", "agent:main:main")), "ok");
+	// ollie's main session
+	assert.equal(await trigger(report("ollie", "agent:ollie:main")), "ok");
+	// voice: the direct-chat key has no session (dmScope main), main takes it with the voice route
+	assert.equal(await trigger(report("ollie", voice)), "ok");
+	assert.deepEqual(calls.map((c) => c.opts), [
+		{ agentId: "main", sessionKey: "agent:main:main", contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ollie", sessionKey: "agent:ollie:main", contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ollie", sessionKey: voice, deliveryContext: { channel: "voice", to: "owner", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+		{ agentId: "ollie", sessionKey: "agent:ollie:main", deliveryContext: { channel: "voice", to: "owner", accountId: "default" }, contextKey: "beakdrop:report:T01abc" },
+	]);
+	assert.deepEqual(lines, [
+		'report: turn enqueued {"agent":"ollie-hostops","thread":"T01abc","sessionKey":"agent:main:main"}',
+		'report: turn enqueued {"agent":"ollie","thread":"T01abc","sessionKey":"agent:ollie:main"}',
+		'report: turn enqueued {"agent":"ollie","thread":"T01abc","sessionKey":"agent:ollie:main"}',
+	]);
+
+	// another agent's main is not ours
+	calls.length = 0;
+	assert.equal(await trigger(report("ollie", "agent:main:main")), "ok");
+	assert.equal(calls.length, 0);
+});
+
 test("noteAnswer: a targetless send answers the calling chat; other tools and actions do not count", () => {
 	const answered = new Map<string, number>();
 	noteAnswer({ toolName: "message", params: { message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:line-personal:group:C5" }, answered, 1);
