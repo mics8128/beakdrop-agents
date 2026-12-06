@@ -753,7 +753,7 @@ Read the whole thread, then answer them in a few sentences: the result, or what 
 };
 
 // src/index.ts
-var VERSION = "0.10.0";
+var VERSION = "0.10.1";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
