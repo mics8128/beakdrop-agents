@@ -492,7 +492,8 @@ test("mail on a thread attached to one matter (no route) wakes matter:<T>; sever
 
 test("in a matter session the msg CLI and MCP send carry the matter; elsewhere nothing is added", () => {
 	const agents = new Set(["ada"]);
-	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+	// OpenClaw lowercases session keys: the session woken as matter:T2001 runs as agent:ada:matter:t2001
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" };
 	const exec = withRoute({ toolName: "exec", params: { command: "msg send x", env: { BEAKDROP_MATTER: "T1" } } }, ctx, agents);
 	assert.equal((exec?.params.env as Record<string, string>).BEAKDROP_MATTER, "T2001");
 	const send = withRoute({ toolName: "msg__send", params: { body: "x", matter: "T9" } }, ctx, agents);
@@ -500,11 +501,13 @@ test("in a matter session the msg CLI and MCP send carry the matter; elsewhere n
 	assert.equal(withRoute({ toolName: "msg__read", params: { id: "t" } }, ctx, agents)?.params.matter, undefined);
 	const other = withRoute({ toolName: "msg__send", params: { body: "x" } }, { agentId: "ada", sessionKey: "agent:ada:msg:T01abc" }, agents);
 	assert.equal(other?.params.matter, undefined);
+	const upper = withRoute({ toolName: "msg__send", params: { body: "x" } }, { agentId: "ada", sessionKey: "agent:ada:matter:T2001" }, agents);
+	assert.equal(upper?.params.matter, "T2001");
 });
 
 test("matterAsk: only a message-tool send inside a matter session of a served agent", () => {
 	const agents = new Set(["ada"]);
-	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" };
 	const send = { toolName: "message", params: { action: "send", target: "Line:Group:C9F", message: `${"x".repeat(70)}\nsecond` } };
 	assert.deepEqual(matterAsk(send, ctx, agents), { matter: "T2001", peer: "c9f", text: "x".repeat(60) });
 	assert.equal(matterAsk({ toolName: "message", params: { action: "react", target: "c9f" } }, ctx, agents), undefined);

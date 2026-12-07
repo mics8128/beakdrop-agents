@@ -16,7 +16,7 @@ import { MATTER_GUIDANCE, MATTER_ID, MATTER_TOOLS, matterCard, runMatterTool } f
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.10.1";
+export const VERSION = "0.10.2";
 const ID = "openclaw-beakdrop";
 
 /** Where OpenClaw sends a session event's reply (a channel route target). */
@@ -322,9 +322,11 @@ export function classFor(agentId: string, sessionKey: string, trigger?: string):
 	return !openChat && seg.some((s) => s === "direct" || s === "group" || s === "channel") ? "human" : "normal";
 }
 
-/** The matter of a session key agent:<id>:matter:<T>, else undefined. */
+/** The matter of a session key agent:<id>:matter:<T>, else undefined. OpenClaw lowercases session keys, so the
+ * session woken as matter:T2001 runs as agent:<id>:matter:t2001. */
 export function matterOf(agentId: string, sessionKey: string): string | undefined {
-	const t = sessionKey.startsWith(`agent:${agentId}:matter:`) ? sessionKey.slice(`agent:${agentId}:matter:`.length) : "";
+	const prefix = `agent:${agentId}:matter:`.toLowerCase();
+	const t = sessionKey.toLowerCase().startsWith(prefix) ? sessionKey.slice(prefix.length).toUpperCase() : "";
 	return MATTER_ID.test(t) ? t : undefined;
 }
 
