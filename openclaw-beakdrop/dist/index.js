@@ -494,8 +494,370 @@ ${val}` : val;
   return { stop: () => end(true).then(() => done), done };
 }
 
+// ../core/src/directory.ts
+import { createHash } from "node:crypto";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, writeFileSync } from "node:fs";
+import { dirname as dirname2 } from "node:path";
+var bare = (s) => s.split("（")[0].trim();
+var len = (s) => [...s].length;
+function parseDirectory(text) {
+  const people = new Map;
+  const groups = new Map;
+  let section = "";
+  let heading = "";
+  let block;
+  for (const l of text.split(`
+`)) {
+    if (l.startsWith("## "))
+      section = l.slice(3).trim();
+    else if (l.startsWith("### "))
+      heading = l.slice(4).trim();
+    const open = /^<!-- members:(\w+) -->/.exec(l);
+    if (open)
+      groups.set(open[1], block = { name: heading, members: [] });
+    else if (l.startsWith("<!-- /members:"))
+      block = undefined;
+    else if (block && l.startsWith("- "))
+      block.members.push(bare(l.slice(2)));
+    else if (section === "人物" && l.startsWith("|")) {
+      const [who, real, , hours] = l.split("|").slice(1).map((c) => c.trim());
+      if (who && who !== "稱呼" && !/^:?-+:?$/.test(who))
+        people.set(who, { real: real ?? "", hours: hours ?? "" });
+    }
+  }
+  return { people, groups };
+}
+var REQUIRED_SECTIONS = ["部門與地址", "人物", "LINE 群", "找人", "自動檢查"];
+var PEOPLE_HEADER = ["稱呼", "真名", "角色", "作息與回覆習性"];
+var CELL_LIMITS = {
+  "|項目": 20,
+  "|說明": 160,
+  "部門與地址|業務": 90,
+  "部門與地址|部門": 12,
+  "部門與地址|msg 地址": 40,
+  "人物|稱呼": 12,
+  "人物|真名": 20,
+  "人物|角色": 60,
+  "人物|作息與回覆習性": 80,
+  "Telegram 群|topic": 10,
+  "Telegram 群|名稱": 20,
+  "Telegram 群|用途": 30
+};
+var LINE_ITEM_LIMITS = { 頻道: 100, 用途: 80, 注意: 100, 舊名: 40 };
+var WHERE_LIMIT = 150;
+var LINE_LIMIT = 160;
+var FILE_LIMIT = 1e4;
+var PEOPLE_LIMIT = 40;
+var MARKER = /^<!-- (\/?)(members:\w+|who:auto|check:auto) -->\s*$/;
+function checkDirectory(text, mailboxes) {
+  if (!text.trim())
+    return ["找誰.md 是空的"];
+  const out = [];
+  const at = (n, m) => out.push(`第 ${n} 行：${m}`);
+  const dir = parseDirectory(text);
+  const known = new Set([...dir.people].flatMap(([k, p]) => [k, bare(p.real)]).filter(Boolean).map((s) => s.toLowerCase()));
+  const kindOf = new Map(mailboxes?.map((m) => [m.name.toLowerCase(), m.kind]));
+  const sections = new Set;
+  const seenMarkers = new Set;
+  const seenPeople = new Set;
+  let section = "";
+  let channel = "";
+  let header;
+  let open;
+  text.split(`
+`).forEach((l, i) => {
+    const n = i + 1;
+    if (/\bu[0-9a-f]{32}\b/.test(l))
+      at(n, "有 LINE mid（u 加 32 碼）");
+    if (l.startsWith("## ")) {
+      section = l.slice(3).trim();
+      sections.add(section);
+      header = undefined;
+      channel = "";
+      return;
+    }
+    if (l.startsWith("### ")) {
+      channel = "";
+      return;
+    }
+    if (l.startsWith("# "))
+      return;
+    const mk = MARKER.exec(l);
+    if (mk) {
+      const [, close, name] = mk;
+      if (close) {
+        if (open?.name === name)
+          open = undefined;
+        else
+          at(n, `<!-- /${name} --> 沒有對應的開頭標記`);
+        return;
+      }
+      if (open)
+        at(open.line, `<!-- ${open.name} --> 沒有結尾標記`);
+      if (seenMarkers.has(name))
+        at(n, `<!-- ${name} --> 出現第二次`);
+      seenMarkers.add(name);
+      open = { name, line: n };
+      const id = name.startsWith("members:") ? name.slice(8) : "";
+      if (id && !channel.includes(id))
+        at(n, `成員區塊 ${id} 所在的群，「頻道：」行沒有這個 id`);
+      return;
+    }
+    if (open?.name.startsWith("members:") && l.startsWith("- ")) {
+      const who = bare(l.slice(2));
+      if (!known.has(who.toLowerCase()))
+        at(n, `成員「${who}」不在人物表`);
+    }
+    if (open?.name === "check:auto" && l.startsWith("- 問題：") && l.trim() !== "- 問題：無")
+      at(n, `自動檢查：${l.slice(2).trim()}`);
+    if (l.startsWith("|")) {
+      const cells = l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      if (!header) {
+        header = cells;
+        if (section === "人物" && cells.join("|") !== PEOPLE_HEADER.join("|"))
+          at(n, `人物表表頭是「${cells.join(" | ")}」，應有欄位：${PEOPLE_HEADER.join(" | ")}`);
+        return;
+      }
+      if (cells.every((c) => /^:?-+:?$/.test(c)))
+        return;
+      if (cells.length !== header.length)
+        at(n, `${cells.length} 欄，表頭 ${header.length} 欄`);
+      cells.forEach((c, j) => {
+        const limit = CELL_LIMITS[`${section}|${header[j]}`] ?? LINE_LIMIT;
+        if (len(c) > limit)
+          at(n, `「${cells[0]}」的${header[j] ?? `第 ${j + 1} 欄`} ${len(c)} 字，上限 ${limit}`);
+      });
+      if (section === "人物") {
+        const who = cells[0] ?? "";
+        if (!who)
+          at(n, "稱呼是空的");
+        else if (seenPeople.has(who.toLowerCase()))
+          at(n, `稱呼「${who}」重複`);
+        else if (kindOf.get(who.toLowerCase()) === "agent" || kindOf.get(who.toLowerCase()) === "group")
+          at(n, `稱呼「${who}」和內部信箱同名（${kindOf.get(who.toLowerCase())}）`);
+        seenPeople.add(who.toLowerCase());
+      }
+      if (section === "部門與地址" && mailboxes) {
+        const addr = /([A-Za-z0-9._-]+)@agent\.esapp\.net/.exec(cells[2] ?? "")?.[1];
+        if (!addr || kindOf.get(addr.toLowerCase()) !== "agent")
+          at(n, `「${cells[1]}」的地址 ${cells[2] ?? ""} 不是內部 agent 信箱`);
+      }
+      return;
+    }
+    header = undefined;
+    if (!l.trim())
+      return;
+    const item = section === "LINE 群" ? /^- ([^：]+)：/.exec(l)?.[1] : undefined;
+    if (item === "頻道")
+      channel = l;
+    const limit = item && LINE_ITEM_LIMITS[item] ? LINE_ITEM_LIMITS[item] : section === "去哪找" && l.startsWith("- ") ? WHERE_LIMIT : LINE_LIMIT;
+    if (len(l) > limit)
+      at(n, `${len(l)} 字，上限 ${limit}`);
+  });
+  if (open)
+    at(open.line, `<!-- ${open.name} --> 沒有結尾標記`);
+  for (const s of REQUIRED_SECTIONS)
+    if (!sections.has(s))
+      out.push(`缺少段落「## ${s}」`);
+  if (dir.people.size > PEOPLE_LIMIT)
+    out.push(`人物表 ${dir.people.size} 列，上限 ${PEOPLE_LIMIT}`);
+  if (len(text) > FILE_LIMIT)
+    out.push(`全檔 ${len(text)} 字，上限 ${FILE_LIMIT}`);
+  return out;
+}
+var MAILBOX_TTL = 10 * 60000;
+var mailboxCache = new Map;
+async function mailboxes(env, now = Date.now()) {
+  const hit = mailboxCache.get(env.url);
+  if (hit && now - hit.at < MAILBOX_TTL)
+    return hit.list;
+  try {
+    const res = await fetch(`${env.url.replace(/\/+$/, "")}/api/directory`, { headers: { Authorization: `Bearer ${env.token}` } });
+    if (!res.ok)
+      return;
+    const list = ((await res.json()).entries ?? []).map(({ name, address, kind }) => ({ name, address, kind }));
+    mailboxCache.set(env.url, { at: now, list });
+    return list;
+  } catch {
+    return;
+  }
+}
+var sha = (s) => createHash("sha256").update(s).digest("hex");
+function readCache(file) {
+  if (!file)
+    return;
+  try {
+    const c = JSON.parse(readFileSync2(file, "utf8"));
+    return typeof c?.text === "string" && typeof c.savedAt === "number" ? c : undefined;
+  } catch {
+    return;
+  }
+}
+async function loadDirectory(env, now = Date.now()) {
+  const boxes = await mailboxes(env, now);
+  let text;
+  let problems;
+  try {
+    text = readFileSync2(env.directoryFile ?? "", "utf8");
+    problems = checkDirectory(text, boxes);
+  } catch (e) {
+    problems = [`找誰.md 讀不到（${env.directoryFile}）：${e.message}`];
+  }
+  const cached = readCache(env.directoryCache);
+  if (text !== undefined && problems.length === 0) {
+    const h = sha(text);
+    if (env.directoryCache && cached?.sha256 !== h) {
+      mkdirSync2(dirname2(env.directoryCache), { recursive: true });
+      const tmp = `${env.directoryCache}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ savedAt: now, sha256: h, text }), { mode: 384 });
+      renameSync2(tmp, env.directoryCache);
+    }
+    return { dir: parseDirectory(text), source: "file", at: now, problems, mailboxes: boxes };
+  }
+  if (cached)
+    return { dir: parseDirectory(cached.text), source: "cache", at: cached.savedAt, problems, mailboxes: boxes };
+  return { source: "none", problems, mailboxes: boxes };
+}
+var OTHER = /^其他[:：]/;
+function unknownWaiters(waits, l) {
+  if (!Array.isArray(waits) || waits.length === 0)
+    return [];
+  if (!l.dir || !l.mailboxes)
+    return;
+  const names = new Set([...[...l.dir.people].flatMap(([k, p]) => [k, bare(p.real)]), ...l.mailboxes.flatMap((m) => [m.name, m.address])].filter(Boolean).map((s) => s.toLowerCase()));
+  const out = [];
+  for (const w of waits) {
+    const raw = w && typeof w === "object" && "who" in w ? w.who : undefined;
+    const who = typeof raw === "string" ? raw.trim() : "";
+    if (who && !OTHER.test(who) && !names.has(who.toLowerCase()) && !out.includes(who))
+      out.push(who);
+  }
+  return out;
+}
+var KIND = { agent: "agent", person: "人員", group: "群組" };
+var fmtTime = (ms) => new Date(ms).toLocaleString("sv-SE", { timeZone: "Asia/Taipei" }).slice(5, 16);
+function namesLine(l) {
+  const people = l.dir ? [...l.dir.people.keys()].join("、") : "（無）";
+  const boxes = l.mailboxes ? l.mailboxes.map((m) => m.name).join("、") : "（讀不到）";
+  return `人物：${people}；內部信箱：${boxes}`;
+}
+function sourceLine(l) {
+  if (l.source === "file")
+    return "來源：找誰.md（檢查通過）";
+  const why = `目前的找誰.md 檢查未通過：${l.problems[0] ?? ""}${l.problems.length > 1 ? ` 等 ${l.problems.length} 項` : ""}`;
+  if (l.source === "cache")
+    return `來源：上一份通過檢查的資料（${fmtTime(l.at)} 存）；${why}`;
+  return `來源：無可用資料；${why}`;
+}
+async function runWhoTool(p, env) {
+  if (!env.directoryFile)
+    return "這個部門沒有設定找誰.md（directoryFile）";
+  const l = await loadDirectory(env);
+  if (p.action === "check") {
+    const tail = l.mailboxes ? "" : `
+內部信箱讀不到：部門地址與撞名沒有核對`;
+    if (l.problems.length === 0)
+      return `找誰.md 檢查通過：${l.dir.people.size} 人、${l.dir.groups.size} 個群、${l.mailboxes?.length ?? 0} 個內部信箱${tail}`;
+    return `找誰.md 檢查未通過（${l.problems.length} 項）：
+${l.problems.join(`
+`)}${tail}`;
+  }
+  if (p.action !== "list")
+    throw new Error("action must be list or check");
+  const lines = [sourceLine(l)];
+  const name = typeof p.name === "string" ? p.name.trim().toLowerCase() : "";
+  const person = l.dir && [...l.dir.people].find(([k, v]) => k.toLowerCase() === name || bare(v.real).toLowerCase() === name);
+  const box = l.mailboxes?.find((m) => m.name.toLowerCase() === name || m.address.toLowerCase() === name);
+  if (name && (person || box)) {
+    if (person) {
+      const [k, v] = person;
+      const groups = [...l.dir.groups.values()].filter((g) => g.members.includes(k) || g.members.includes(bare(v.real))).map((g) => g.name);
+      lines.push(`人物：${k}｜${v.real}｜${v.hours || "（作息未填）"}`, `LINE 群：${groups.join("、") || "（不在任何群）"}`);
+    }
+    if (box)
+      lines.push(`內部信箱：${box.address}（${KIND[box.kind] ?? box.kind}）`);
+    return lines.join(`
+`);
+  }
+  if (name)
+    lines.push(`「${p.name}」不在名單`);
+  if (l.dir) {
+    lines.push("人物（稱呼｜真名｜作息與回覆習性）：", ...[...l.dir.people].map(([k, v]) => `- ${k}｜${v.real}｜${v.hours}`));
+    lines.push("LINE 群成員：", ...[...l.dir.groups.values()].map((g) => `- ${g.name}：${g.members.join("、")}`));
+  }
+  lines.push(l.mailboxes ? `內部信箱：${l.mailboxes.map((m) => `${m.name}（${KIND[m.kind] ?? m.kind}）`).join("、")}` : "內部信箱：讀不到");
+  lines.push("其他: 開頭的等待不核對名單");
+  return lines.join(`
+`);
+}
+var WATCH_TITLE = "[找誰檢查] 找誰.md 檢查未通過";
+async function api(env, method, path, body) {
+  const res = await fetch(`${env.url.replace(/\/+$/, "")}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${env.token}`, ...body === undefined ? {} : { "Content-Type": "application/json" } },
+    ...body === undefined ? {} : { body: JSON.stringify(body) }
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok)
+    throw new Error(typeof json.error === "string" ? json.error : `HTTP ${res.status}`);
+  return json;
+}
+async function watchDirectory(env, stateFile, now = Date.now()) {
+  const l = await loadDirectory(env, now);
+  if (!l.mailboxes)
+    return;
+  let st = {};
+  try {
+    st = JSON.parse(readFileSync2(stateFile, "utf8"));
+  } catch {}
+  const save = () => {
+    mkdirSync2(dirname2(stateFile), { recursive: true });
+    writeFileSync(`${stateFile}.tmp`, JSON.stringify(st));
+    renameSync2(`${stateFile}.tmp`, stateFile);
+  };
+  if (l.problems.length === 0) {
+    if (!st.pending && !st.matter)
+      return;
+    const closed = st.matter;
+    if (closed)
+      await api(env, "POST", `/api/matters/${closed}/close`, { result: "done", evidence: `找誰.md ${fmtTime(now)} 檢查通過` }).catch(() => {});
+    st = {};
+    save();
+    return closed ? `closed ${closed}` : undefined;
+  }
+  const h = sha(l.problems.join(`
+`));
+  if (st.pending !== h) {
+    st.pending = h;
+    save();
+    return;
+  }
+  if (st.reported === h)
+    return;
+  const detail = l.problems.join(`
+`).slice(0, 1500);
+  const due = String(Math.floor(now / 1000));
+  if (!st.matter) {
+    const open = (await api(env, "GET", `/api/matters?${new URLSearchParams({ q: WATCH_TITLE })}`)).matters;
+    st.matter = open?.find((m) => m.title === WATCH_TITLE)?.id;
+  }
+  if (st.matter) {
+    try {
+      await api(env, "PATCH", `/api/matters/${st.matter}`, { due, detail, note: "檢查結果變了" });
+    } catch {
+      st.matter = undefined;
+    }
+  }
+  if (!st.matter) {
+    const r = await api(env, "POST", "/api/matters", { title: WATCH_TITLE, due, next: "找誰.md 檢查通過", detail });
+    st.matter = r.matter?.id ?? /^T[0-9]+/.exec(String(r.text))?.[0];
+  }
+  st.reported = h;
+  save();
+  return `reported ${st.matter}`;
+}
+
 // ../core/src/matter.ts
-import { existsSync, readFileSync as readFileSync2 } from "node:fs";
 var MATTER_ID = /^T[0-9]{1,9}$/;
 var s = (description) => ({ type: "string", description });
 var strings = (description) => ({ type: "array", description, items: { type: "string" } });
@@ -505,7 +867,7 @@ var wait = {
   additionalProperties: false,
   required: ["who", "where"],
   properties: {
-    who: s("Who the matter waits on: a name, a mailbox identity, or 外部:<name>"),
+    who: s("Who the matter waits on: a name in who_directory list, an internal mailbox, or 其他:<name> (not checked)"),
     where: s("Where: session:<key>, msg:<thread id>, voice:<device>, email:<address>, note:<text>, or any non-empty string"),
     verify: s("How the answer is verified (optional)")
   }
@@ -584,63 +946,32 @@ var MATTER_TOOLS = [
     name: "matter_close",
     description: "Closes a matter as done or cancelled; only the owner or requester may. A matter with an origin reports back to its creator.",
     parameters: obj({ id, result: { ...s("done or cancelled"), enum: ["done", "cancelled"] }, evidence: s("Evidence for done, or the reason for cancelled") }, ["id", "result", "evidence"])
+  },
+  {
+    name: "who_directory",
+    description: "The who list (找誰.md people, LINE group members, internal mailboxes) that matter waits are checked against, or the check of the current 找誰.md file.",
+    parameters: obj({
+      action: { ...s("list: the who list; check: problems of the current 找誰.md file"), enum: ["list", "check"] },
+      name: s("With list: only this name (person, real name or mailbox)")
+    }, ["action"])
   }
 ];
-var MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close.";
-function parseDirectory(text) {
-  const people = new Map;
-  const groups = new Map;
-  let section = "";
-  let heading = "";
-  let block;
-  for (const l of text.split(`
-`)) {
-    if (l.startsWith("## "))
-      section = l.slice(3).trim();
-    else if (l.startsWith("### "))
-      heading = l.slice(4).trim();
-    const open = /^<!-- members:(\w+) -->/.exec(l);
-    if (open)
-      groups.set(open[1], block = { name: heading, members: [] });
-    else if (l.startsWith("<!-- /members:"))
-      block = undefined;
-    else if (block && l.startsWith("- "))
-      block.members.push(l.slice(2).split("（")[0].trim());
-    else if (section === "人物" && l.startsWith("|")) {
-      const [who, real] = l.split("|").slice(1).map((c) => c.trim());
-      if (who && who !== "稱呼" && !/^:?-+:?$/.test(who))
-        people.set(who, real ?? "");
-    }
-  }
-  return { people, groups };
-}
+var MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close; who_directory lists the names a wait may use.";
 var str = (v) => typeof v === "string" ? v.trim() : "";
-function waitFacts(waits, env) {
+function waitFacts(waits, env, dir) {
   if (!Array.isArray(waits))
     return [];
-  let dir;
   const out = [];
-  if (env.directoryFile) {
-    if (existsSync(env.directoryFile))
-      dir = parseDirectory(readFileSync2(env.directoryFile, "utf8"));
-    else
-      out.push(`找誰.md 讀不到（${env.directoryFile}），人物表與群成員沒有核對`);
-  }
   for (const w of waits) {
     const who = str(w?.who);
     const where = str(w?.where);
-    let name;
-    if (dir && who && !who.startsWith("外部")) {
-      name = [...dir.people.keys()].find((k) => k.toLowerCase() === who.toLowerCase());
-      if (!name && !env.agents?.has(who))
-        out.push(`「${who}」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：${[...dir.people.keys()].join("、")}`);
-    }
     const key = where.startsWith("session:") ? where.slice(8) : undefined;
     if (key && env.sessions && !env.sessions.has(key))
       out.push(`${where} 不在本部門的對話清單`);
+    const name = dir && who ? [...dir.people.keys()].find((k) => k.toLowerCase() === who.toLowerCase()) : undefined;
     const gid = name && key ? /:group:([0-9a-z]+)$/i.exec(key)?.[1] : undefined;
     const g = gid ? dir.groups.get(gid) : undefined;
-    const real = name ? dir.people.get(name) : undefined;
+    const real = name ? dir.people.get(name).real.split("（")[0].trim() : undefined;
     const has = (m) => m.includes(name) || !!real && m.includes(real);
     if (g && !has(g.members)) {
       const at = [...dir.groups.values()].filter((x) => has(x.members)).map((x) => x.name);
@@ -648,6 +979,17 @@ function waitFacts(waits, env) {
     }
   }
   return out;
+}
+async function checkWaits(waits, env) {
+  if (!Array.isArray(waits) || !env.directoryFile)
+    return { facts: [] };
+  const l = await loadDirectory(env);
+  const unknown = unknownWaiters(waits, l);
+  if (unknown === undefined)
+    return { facts: [`名單無法取得，等待沒有核對（${sourceLine(l)}）`], dir: l.dir };
+  if (unknown.length > 0)
+    throw new Error(`等待的人${unknown.map((u) => `「${u}」`).join("、")}不在名單。${namesLine(l)}；其他: 開頭不核對名單`);
+  return { facts: l.source === "cache" ? [sourceLine(l)] : [], dir: l.dir };
 }
 var ADD = ["title", "due", "next", "owner", "requester", "detail", "threads", "waits", "note"];
 var UPDATE = ["title", "owner", "requester", "due", "next", "detail", "state", "threads_add", "threads_remove", "waits", "ask", "answer", "note"];
@@ -675,10 +1017,12 @@ async function runMatterTool(name, p, env) {
   let text;
   let facts = [];
   switch (name) {
-    case "matter_add":
+    case "matter_add": {
+      const c = await checkWaits(p.waits, env);
       text = await call(env, "POST", "/api/matters", { ...pick(p, ADD), ...env.origin ? { origin: env.origin } : {}, ...env.originRun ? { origin_run: env.originRun } : {} });
-      facts = waitFacts(p.waits, env);
+      facts = [...c.facts, ...waitFacts(p.waits, env, c.dir)];
       break;
+    }
     case "matter_list": {
       const q = new URLSearchParams(Object.entries(pick(p, LIST)).map(([k, v]) => [k, String(v)]));
       if (p.overdue === true)
@@ -689,16 +1033,20 @@ async function runMatterTool(name, p, env) {
     case "matter_get":
       text = await call(env, "GET", `/api/matters/${matterId(p.id)}`);
       break;
-    case "matter_update":
+    case "matter_update": {
+      const c = await checkWaits(p.waits, env);
       text = await call(env, "PATCH", `/api/matters/${matterId(p.id)}`, pick(p, UPDATE));
-      facts = waitFacts(p.waits, env);
+      facts = [...c.facts, ...waitFacts(p.waits, env, c.dir)];
       break;
+    }
     case "matter_note":
       text = await call(env, "POST", `/api/matters/${matterId(p.id)}/notes`, { text: p.text });
       break;
     case "matter_close":
       text = await call(env, "POST", `/api/matters/${matterId(p.id)}/close`, { result: p.result, evidence: p.evidence });
       break;
+    case "who_directory":
+      return runWhoTool(p, env);
     default:
       throw new Error(`unknown matter tool ${name}`);
   }
@@ -753,7 +1101,7 @@ Read the whole thread, then answer them in a few sentences: the result, or what 
 };
 
 // src/index.ts
-var VERSION = "0.10.3";
+var VERSION = "0.11.0";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
@@ -1064,6 +1412,8 @@ function parseConfig(raw) {
     return "perAgentHuman must be a whole number >= 0";
   if (c.directoryFile !== undefined && (typeof c.directoryFile !== "string" || !c.directoryFile))
     return "directoryFile must be a non-empty path";
+  if (c.directoryOwner !== undefined && (!c.directoryFile || !c.identities.some((i) => i.agent === c.directoryOwner)))
+    return "directoryOwner must be one of identities and needs directoryFile";
   return c;
 }
 var fieldsLogger = (l) => {
@@ -1135,8 +1485,8 @@ ${ask.text}`;
             token: id.token,
             origin: ctx.sessionKey,
             originRun: ctx.runId,
-            agents: new Set(cfg.identities.flatMap((i) => [i.agent, i.agentId ?? i.agent])),
             directoryFile: cfg.directoryFile,
+            directoryCache: stateDir && join(stateDir, "beakdrop", "directory-good.json"),
             sessions
           });
           return { content: [{ type: "text", text }] };
@@ -1146,16 +1496,19 @@ ${ask.text}`;
     const inFlight = new Set;
     let handle;
     let refreshTimer;
+    let stateDir;
     api.registerService({
       id: ID,
       apiVersion: 2,
       async start(ctx) {
         const log = fieldsLogger(ctx.logger ?? api.logger);
+        stateDir = ctx.stateDir;
         const cfg = parseConfig(api.pluginConfig);
         if (typeof cfg === "string") {
           log.error(`not started: ${cfg}`);
           return;
         }
+        const owner = cfg.directoryOwner ? cfg.identities.find((i) => i.agent === cfg.directoryOwner) : undefined;
         const refresh = async () => {
           for (const i of cfg.identities) {
             try {
@@ -1163,6 +1516,11 @@ ${ask.text}`;
               if (res.ok)
                 wheres.set(i.agentId ?? i.agent, new Set((await res.json()).wheres ?? []));
             } catch {}
+          }
+          if (owner) {
+            const dir = join(ctx.stateDir, "beakdrop");
+            const env = { url: cfg.url, token: owner.token, directoryFile: cfg.directoryFile, directoryCache: join(dir, "directory-good.json") };
+            await watchDirectory(env, join(dir, "directory-watch.json")).then((did) => did && log.info(`directory watch: ${did}`), (e) => log.warn(`directory watch failed: ${e.message}`));
           }
         };
         refresh();
