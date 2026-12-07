@@ -753,7 +753,7 @@ Read the whole thread, then answer them in a few sentences: the result, or what 
 };
 
 // src/index.ts
-var VERSION = "0.10.2";
+var VERSION = "0.10.3";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
@@ -990,10 +990,32 @@ function noteAnswer(event, ctx, answered, now = Date.now()) {
   if (peer)
     answered.set(peer, now);
 }
+function delivered(v, depth = 0) {
+  if (depth > 6)
+    return false;
+  if (typeof v === "string") {
+    if (!v.includes("messageId"))
+      return false;
+    try {
+      return delivered(JSON.parse(v), depth + 1);
+    } catch {
+      return false;
+    }
+  }
+  if (Array.isArray(v))
+    return v.some((x) => delivered(x, depth + 1));
+  if (!isObject(v))
+    return false;
+  const id = v.messageId;
+  return typeof id === "string" && id !== "" || typeof id === "number" || Object.values(v).some((x) => delivered(x, depth + 1));
+}
 function matterAsk(event, ctx, agents) {
-  const p = event.params;
   const matter = ctx.agentId && agents.has(ctx.agentId) && ctx.sessionKey ? matterOf(ctx.agentId, ctx.sessionKey) : undefined;
-  if (!matter || event.toolName !== "message" || (p.action ?? "send") !== "send")
+  const viaDispatch = event.toolName === "dispatch_action" && event.params.id === "message" && isObject(event.params.args);
+  if (!matter || event.toolName !== "message" && !viaDispatch || event.error || !delivered(event.result))
+    return;
+  const p = viaDispatch ? event.params.args : event.params;
+  if ((p.action ?? "send") !== "send")
     return;
   const target = [p.target, p.to].find((v) => typeof v === "string" && v !== "");
   const peer = target?.replace(/^((channel|group|user|telegram|line):)+/i, "").toLowerCase();
@@ -1070,10 +1092,24 @@ var src_default = {
       api.on("before_tool_call", (event, ctx) => {
         if (ctx.agentId && agents.has(ctx.agentId))
           noteAnswer(event, ctx, answered);
-        const ask = matterAsk(event, ctx, agents);
-        if (ask)
-          post(ctx.agentId, `/api/matters/${ask.matter}/asks`, { peer: ask.peer, text: ask.text });
         return withRoute(event, ctx, agents, humanUntil);
+      });
+      const asked = new Map;
+      api.on("after_tool_call", (event, ctx) => {
+        const ask = matterAsk(event, ctx, agents);
+        if (!ask)
+          return;
+        const key = `${ask.matter}
+${ask.peer}
+${ask.text}`;
+        const now = Date.now();
+        for (const [k, at] of asked)
+          if (now - at > 60000)
+            asked.delete(k);
+        if (asked.has(key))
+          return;
+        asked.set(key, now);
+        post(ctx.agentId, `/api/matters/${ask.matter}/asks`, { peer: ask.peer, text: ask.text });
       });
       api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
       api.on("message_received", (event, ctx) => {

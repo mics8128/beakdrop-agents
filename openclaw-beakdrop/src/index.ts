@@ -16,7 +16,7 @@ import { MATTER_GUIDANCE, MATTER_ID, MATTER_TOOLS, matterCard, runMatterTool } f
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.10.2";
+export const VERSION = "0.10.3";
 const ID = "openclaw-beakdrop";
 
 /** Where OpenClaw sends a session event's reply (a channel route target). */
@@ -59,6 +59,11 @@ export interface ToolCallEvent {
 	toolName: string;
 	params: Record<string, unknown>;
 }
+/** after_tool_call: the call with its outcome (either may be missing). */
+export interface ToolResultEvent extends ToolCallEvent {
+	result?: unknown;
+	error?: string;
+}
 export interface ToolCtx {
 	agentId?: string;
 	sessionKey?: string;
@@ -75,6 +80,7 @@ interface PluginApi extends EnqueueApi {
 	pluginConfig?: unknown;
 	logger: PluginLogger;
 	on(hook: "before_tool_call", handler: (event: ToolCallEvent, ctx: ToolCtx) => { params: Record<string, unknown> } | undefined): void;
+	on(hook: "after_tool_call", handler: (event: ToolResultEvent, ctx: ToolCtx) => void): void;
 	on(hook: "message_received", handler: (event: MessageEvent, ctx: ToolCtx & { channelId?: string }) => void): void;
 	registerTool(factory: (ctx: ToolCtx) => MatterTool[] | null, opts: { names: string[]; promptGuidance: string }): void;
 	on(hook: "before_prompt_build", handler: (event: unknown, ctx: ToolCtx) => { appendSystemContext: string } | undefined): void;
@@ -396,14 +402,34 @@ export function noteAnswer(event: ToolCallEvent, ctx: ToolCtx, answered: Map<str
 	if (peer) answered.set(peer, now);
 }
 
+/** A messageId anywhere in a tool result (objects, or JSON text inside them): the channel took the message. */
+function delivered(v: unknown, depth = 0): boolean {
+	if (depth > 6) return false;
+	if (typeof v === "string") {
+		if (!v.includes("messageId")) return false;
+		try {
+			return delivered(JSON.parse(v), depth + 1);
+		} catch {
+			return false;
+		}
+	}
+	if (Array.isArray(v)) return v.some((x) => delivered(x, depth + 1));
+	if (!isObject(v)) return false;
+	const id = v.messageId;
+	return (typeof id === "string" && id !== "") || typeof id === "number" || Object.values(v).some((x) => delivered(x, depth + 1));
+}
+
 /**
- * before_tool_call in a matter session: a message-tool send is recorded on the matter as an ASK to its target
- * (peer: lowercase, channel prefix removed; text: first line, 60 characters).
+ * after_tool_call in a matter session: a delivered message send (the message tool, or dispatch_action calling it) is
+ * recorded on the matter as an ASK to its target (peer: lowercase, channel prefix removed; text: first line, 60
+ * characters). A failed send, or one whose outcome is unreadable, is not.
  */
-export function matterAsk(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { matter: string; peer: string; text: string } | undefined {
-	const p = event.params;
+export function matterAsk(event: ToolResultEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { matter: string; peer: string; text: string } | undefined {
 	const matter = ctx.agentId && agents.has(ctx.agentId) && ctx.sessionKey ? matterOf(ctx.agentId, ctx.sessionKey) : undefined;
-	if (!matter || event.toolName !== "message" || (p.action ?? "send") !== "send") return undefined;
+	const viaDispatch = event.toolName === "dispatch_action" && event.params.id === "message" && isObject(event.params.args);
+	if (!matter || (event.toolName !== "message" && !viaDispatch) || event.error || !delivered(event.result)) return undefined;
+	const p = viaDispatch ? (event.params.args as Record<string, unknown>) : event.params;
+	if ((p.action ?? "send") !== "send") return undefined;
 	const target = [p.target, p.to].find((v): v is string => typeof v === "string" && v !== "");
 	const peer = target?.replace(/^((channel|group|user|telegram|line):)+/i, "").toLowerCase();
 	const body = [p.message, p.text, p.content].find((v): v is string => typeof v === "string");
@@ -478,9 +504,19 @@ export default {
 				}).catch(() => {});
 			api.on("before_tool_call", (event, ctx) => {
 				if (ctx.agentId && agents.has(ctx.agentId)) noteAnswer(event, ctx, answered);
-				const ask = matterAsk(event, ctx, agents);
-				if (ask) post(ctx.agentId!, `/api/matters/${ask.matter}/asks`, { peer: ask.peer, text: ask.text });
 				return withRoute(event, ctx, agents, humanUntil);
+			});
+			// shortcut: in memory, a send seen as dispatch_action and as the message call inside it posts once; a Gateway restart forgets it.
+			const asked = new Map<string, number>();
+			api.on("after_tool_call", (event, ctx) => {
+				const ask = matterAsk(event, ctx, agents);
+				if (!ask) return;
+				const key = `${ask.matter}\n${ask.peer}\n${ask.text}`;
+				const now = Date.now();
+				for (const [k, at] of asked) if (now - at > 60_000) asked.delete(k);
+				if (asked.has(key)) return;
+				asked.set(key, now);
+				post(ctx.agentId!, `/api/matters/${ask.matter}/asks`, { peer: ask.peer, text: ask.text });
 			});
 			api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
 			api.on("message_received", (event, ctx) => {
