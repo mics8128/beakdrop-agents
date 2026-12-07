@@ -10,7 +10,7 @@
 // first read (route_replace), so replies come back here.
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Config, Identity } from "./config.ts";
 import { Activity, CARD_DIR, processStart, removeCard, taskLine, writeCard } from "./card.ts";
 import { MATTER_ID, MATTER_TOOLS, runMatterTool } from "../../core/src/matter.ts";
@@ -143,8 +143,8 @@ export function install(pi: Pi, socketDir?: string, cardDir = CARD_DIR): void {
 					token: id.token,
 					// A subagent's session is not a conversation the service can resume: no origin from it.
 					...(ctx.agent?.kind === "sub" ? {} : { origin: `omp:${ctx.sessionManager.getSessionId()}` }),
-					agents: new Set(cfg.identities.map(i => i.agent)),
 					directoryFile: cfg.directoryFile,
+					directoryCache: join(dirname(cfg.stateFile), "directory-good.json"),
 				});
 				return { content: [{ type: "text", text }], details: {} };
 			},

@@ -46,9 +46,17 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
 - **Matters** (0.10.0, protocol 3; needs a server with matters): the agents of `identities` get six tools,
   `matter_add`, `matter_list`, `matter_get`, `matter_update`, `matter_note` and `matter_close`, which call the
   mailbox REST API (`/api/matters`) with that agent's token and return the server's text. `matter_add` records the
-  calling session and run as the matter's origin. Waits are checked against the optional `directoryFile`: a name
-  missing from its people table, a person not in the group's member list, or a `session:` that is not one of the
-  agent's conversations is appended to the response as a fact; the call is made anyway.
+  calling session and run as the matter's origin. With `directoryFile` set (0.11.0), a wait `who` must be a name or
+  real name from its people table or an internal mailbox (name or address, from `GET /api/directory`), or start with
+  `其他:`; otherwise the call is refused before it reaches the server and the error lists the names. A person not in
+  the group's member list, or a `session:` that is not one of the agent's conversations, is appended as a fact.
+- **who_directory** (0.11.0): `action: "list"` (optional `name`) returns that list with each person's hours and LINE
+  groups; `action: "check"` returns the problems of the current file, one per line with its line number (sections,
+  people table header and columns, marker pairs, members not in the people table, department addresses that are
+  not agent mailboxes, LINE mids, the `check:auto` result, and per-field character limits in
+  `core/src/directory.ts`). A file that passes is copied to `<stateDir>/beakdrop/directory-good.json`; while the file
+  fails, the list and the wait check use that copy and say so. When the list cannot be read at all, waits are not
+  refused and the response says so.
   - `matter.due`, `matter.delivered` and `matter.note` events start a turn in session `matter:<T>` (created when
     missing): a fixed line ([`prompts/wake.md`](../prompts/wake.md)) plus the matter's card. `matter.done` is a report
     like a human thread's `thread.done`: it runs in the conversation that created the matter.
@@ -101,8 +109,12 @@ openclaw plugins install npm:openclaw-beakdrop@0.9.2 --pin --force --accept-capa
 - `perAgent` (whole number >= 0, default 0 = off): mail turns at once per identity (see One turn at a time). Two
   identities that wake the same agent each have their own limit. Versions before 0.6.0 reject it: remove it before
   downgrading.
-- `directoryFile` (path, optional): Markdown file with a `## 人物` table and `<!-- members:<group id> -->` blocks
-  used for the wait facts above; unset: no such facts.
+- `directoryFile` (path, optional): 找誰.md, a Markdown file with a `## 人物` table and `<!-- members:<group id> -->`
+  blocks; unset: waits are not checked and `who_directory` says so.
+- `directoryOwner` (identity, optional, 0.11.0; needs `directoryFile`): this Gateway checks the file every minute.
+  The same problems in two checks in a row open the matter `[找誰檢查] 找誰.md 檢查未通過` for that identity, due now
+  (the server wakes it); changed problems move its due to now once more; a file that passes closes it as done.
+  State: `<stateDir>/beakdrop/directory-watch.json`. Set it on one Gateway only. Versions before 0.11.0 reject it.
 - `perAgentHuman` (whole number >= 0, default 0 = off; needs `perAgent`): turns at once per identity for events the
   server marks `human` (human-request threads, including the `thread.sla_warn`, `thread.sla_late` and
   `thread.sla_overdue` reminders). They run in their own pool ahead of other mail, skip the 10 second wait, and
