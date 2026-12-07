@@ -9,7 +9,7 @@
     "onStartup": true
   },
   "contracts": {
-    "tools": ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"]
+    "tools": ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close", "who_directory"]
   },
   "configContracts": {
     "secretInputs": {
@@ -52,7 +52,12 @@
       "directoryFile": {
         "type": "string",
         "minLength": 1,
-        "description": "Markdown file with the people table and group members; matter waits are checked against it (facts only)"
+        "description": "找誰.md: people table and group members; matter waits must name someone in it or an internal mailbox"
+      },
+      "directoryOwner": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Mailbox identity (one of identities) that owns directoryFile: checked every minute, a matter is opened for it while the check fails"
       },
       "identities": {
         "type": "array",

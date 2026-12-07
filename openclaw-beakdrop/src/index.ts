@@ -12,11 +12,12 @@
 // MCP send carry the matter, a message-tool send records an ASK, and a person's message is recorded as said.
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, isReport, startWake } from "../../core/src/index.ts";
+import { watchDirectory } from "../../core/src/directory.ts";
 import { MATTER_GUIDANCE, MATTER_ID, MATTER_TOOLS, matterCard, runMatterTool } from "../../core/src/matter.ts";
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.10.3";
+export const VERSION = "0.11.1";
 const ID = "openclaw-beakdrop";
 
 /** Where OpenClaw sends a session event's reply (a channel route target). */
@@ -102,8 +103,10 @@ interface Config {
 	perAgent?: number;
 	/** With perAgent: human-request turns at once per mailbox, in their own pool; 0 or unset: no separate pool. */
 	perAgentHuman?: number;
-	/** Markdown file with the people table and group members; wait names and groups are checked against it (facts only). */
+	/** Markdown file with the people table and group members (找誰.md); matter waits must name someone in it or an internal mailbox. */
 	directoryFile?: string;
+	/** Mailbox identity (one of identities) that owns directoryFile: this Gateway checks it every minute and opens a matter for it while it fails. */
+	directoryOwner?: string;
 }
 
 /** Key of a thread with a turn handed to OpenClaw that has not settled yet; scheduled checks skip these. */
@@ -474,6 +477,7 @@ export function parseConfig(raw: unknown): Config | string {
 	if (!validPoll(c.perAgent) || !Number.isInteger(c.perAgent ?? 0)) return "perAgent must be a whole number >= 0";
 	if (!validPoll(c.perAgentHuman) || !Number.isInteger(c.perAgentHuman ?? 0)) return "perAgentHuman must be a whole number >= 0";
 	if (c.directoryFile !== undefined && (typeof c.directoryFile !== "string" || !c.directoryFile)) return "directoryFile must be a non-empty path";
+	if (c.directoryOwner !== undefined && (!c.directoryFile || !c.identities.some((i) => i.agent === c.directoryOwner))) return "directoryOwner must be one of identities and needs directoryFile";
 	return c as Config;
 }
 
@@ -541,8 +545,8 @@ export default {
 							token: id.token,
 							origin: ctx.sessionKey,
 							originRun: ctx.runId,
-							agents: new Set(cfg.identities.flatMap((i) => [i.agent, i.agentId ?? i.agent])),
 							directoryFile: cfg.directoryFile,
+							directoryCache: stateDir && join(stateDir, "beakdrop", "directory-good.json"),
 							sessions,
 						});
 						return { content: [{ type: "text" as const, text }] };
@@ -554,22 +558,33 @@ export default {
 		const inFlight = new Set<string>();
 		let handle: WakeHandle | undefined;
 		let refreshTimer: ReturnType<typeof setInterval> | undefined;
+		let stateDir: string | undefined; // set when the service starts; the tools use it for the directory copy
 		api.registerService({
 			id: ID,
 			apiVersion: 2,
 			async start(ctx) {
 				const log = fieldsLogger(ctx.logger ?? api.logger);
+				stateDir = ctx.stateDir;
 				const cfg = parseConfig(api.pluginConfig);
 				if (typeof cfg === "string") {
 					log.error(`not started: ${cfg}`);
 					return;
 				}
+				const owner = cfg.directoryOwner ? cfg.identities.find((i) => i.agent === cfg.directoryOwner) : undefined;
 				const refresh = async () => {
 					for (const i of cfg.identities) {
 						try {
 							const res = await fetch(`${cfg.url.replace(/\/+$/, "")}/api/matters/wheres`, { headers: { Authorization: `Bearer ${i.token}` } });
 							if (res.ok) wheres.set(i.agentId ?? i.agent, new Set(((await res.json()) as { wheres?: string[] }).wheres ?? []));
 						} catch {}
+					}
+					if (owner) {
+						const dir = join(ctx.stateDir, "beakdrop");
+						const env = { url: cfg.url, token: owner.token, directoryFile: cfg.directoryFile, directoryCache: join(dir, "directory-good.json") };
+						await watchDirectory(env, join(dir, "directory-watch.json")).then(
+							(did) => did && log.info(`directory watch: ${did}`),
+							(e) => log.warn(`directory watch failed: ${(e as Error).message}`),
+						);
 					}
 				};
 				void refresh();

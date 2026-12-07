@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DIRECTORY_MD, FIXTURE_MAILBOXES } from "../../core/src/directory.fixture.ts";
 import type { WakeEvent } from "../../core/src/index.ts";
 import plugin, { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, matterAsk, noteAnswer, parseConfig, prompt, routeSessionKey, rulesFor, saidWhere, withRoute } from "./index.ts";
 import { RULES } from "./prompts.gen.ts";
@@ -243,6 +244,13 @@ test("config: pollMinutes is a number >= 0, top level or per identity", () => {
 		assert.equal(typeof parseConfig({ ...base, pollMinutes: bad }), "string");
 		assert.equal(typeof parseConfig({ ...base, identities: [{ agent: "ada", token: "t", pollMinutes: bad }] }), "string");
 	}
+});
+
+test("config: directoryOwner is one of identities and needs directoryFile", () => {
+	const base = { url: "https://m.example.com", identities: [{ agent: "ada", token: "t" }], directoryFile: "/x/找誰.md" };
+	assert.equal(typeof parseConfig({ ...base, directoryOwner: "ada" }), "object");
+	assert.equal(typeof parseConfig({ ...base, directoryOwner: "bob" }), "string");
+	assert.equal(typeof parseConfig({ ...base, directoryFile: undefined, directoryOwner: "ada" }), "string");
 });
 
 test("wait: the trigger resolves when the turn settles, retry if it failed, at once on abort", async () => {
@@ -539,8 +547,9 @@ async function fakeServer(wheres: string[] = []) {
 		req.on("data", (c) => (raw += c));
 		req.on("end", () => {
 			seen.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : undefined });
-			res.writeHead(req.url === "/api/matters/wheres" ? 200 : 201, { "Content-Type": "application/json" });
-			res.end(JSON.stringify(req.url === "/api/matters/wheres" ? { wheres } : { text: "SERVER TEXT" }));
+			const json = req.url === "/api/matters/wheres" ? { wheres } : req.url === "/api/directory" ? { entries: FIXTURE_MAILBOXES } : { text: "SERVER TEXT" };
+			res.writeHead(req.url === "/api/matters/wheres" || req.url === "/api/directory" ? 200 : 201, { "Content-Type": "application/json" });
+			res.end(JSON.stringify(json));
 		});
 	});
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -568,25 +577,27 @@ function registered(config: unknown) {
 	return { hooks, tools: (ctx: any) => factory!(ctx), service };
 }
 
-test("matter tools exist only for served agents; a call uses that agent's token and returns the server text with facts, never an error", async () => {
+test("matter tools exist only for served agents; a call uses that agent's token; waits outside the who list are refused", async () => {
 	const srv = await fakeServer();
 	const dir = join(mkdtempSync(join(tmpdir(), "bd-")), "dir.md");
-	writeFileSync(dir, "## 人物\n| 稱呼 | 真名 |\n|---|---|\n| Ann | Ann Lee |\n");
+	writeFileSync(dir, DIRECTORY_MD);
 	const r = registered({ url: srv.url, directoryFile: dir, identities: [{ agent: "ada", token: "tok-ada" }, { agent: "mail-b", agentId: "bob", token: "tok-bob" }] });
 	assert.equal(r.tools({ agentId: "openchat-x" }), null);
 	assert.equal(r.tools({}), null);
 	const tools = r.tools({ agentId: "bob", sessionKey: "agent:bob:line:group:c9f", runId: "run-1" })!;
-	assert.deepEqual(tools.map((t: any) => t.name), ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"]);
+	assert.deepEqual(tools.map((t: any) => t.name), ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close", "who_directory"]);
 	for (const t of tools) assert.doesNotMatch(t.description + JSON.stringify(t.parameters), /\b(please|must|should|never|don't|do not|remember)\b|請|不要|記得|應該/i);
 	const add = tools.find((t: any) => t.name === "matter_add");
-	const out = await add.execute("c1", { title: "T", due: "2026-12-07 12:00", next: "n", waits: [{ who: "Terry", where: "note:phone" }, { who: "Ann", where: "note:x" }, { who: "ada", where: "note:y" }] });
-	assert.deepEqual(out.content, [{ type: "text", text: "SERVER TEXT\n「Terry」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：Ann" }]);
-	assert.equal(srv.seen[0].auth, "Bearer tok-bob");
-	assert.deepEqual(srv.seen[0].body.origin, "agent:bob:line:group:c9f");
-	assert.equal(srv.seen[0].body.origin_run, "run-1");
+	await assert.rejects(add.execute("c0", { title: "T", due: "2026-12-07 12:00", next: "n", waits: [{ who: "Terry", where: "note:phone" }] }), /「Terry」不在名單/);
+	const out = await add.execute("c1", { title: "T", due: "2026-12-07 12:00", next: "n", waits: [{ who: "Ann", where: "note:x" }, { who: "ada", where: "note:y" }] });
+	assert.deepEqual(out.content, [{ type: "text", text: "SERVER TEXT" }]);
+	const seen = srv.seen.filter((x) => x.url !== "/api/directory");
+	assert.equal(seen[0].auth, "Bearer tok-bob");
+	assert.deepEqual(seen[0].body.origin, "agent:bob:line:group:c9f");
+	assert.equal(seen[0].body.origin_run, "run-1");
 	const get = await tools.find((t: any) => t.name === "matter_get").execute("c2", { id: "t2001" });
 	assert.equal(get.content[0].text, "SERVER TEXT");
-	assert.equal(srv.seen[1].url, "/api/matters/T2001");
+	assert.equal(srv.seen.at(-1)!.url, "/api/matters/T2001");
 	srv.close();
 });
 
