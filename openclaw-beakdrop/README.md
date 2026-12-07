@@ -55,7 +55,8 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   - Mail on a thread attached to exactly one matter, with no route, wakes `matter:<T>`; with several matters it wakes
     as before and the wake text lists them.
   - In a `matter:<T>` session the msg CLI gets `BEAKDROP_MATTER=<T>` and the MCP `send` gets `matter`, so the thread
-    is attached to the matter; a `message` tool send records an ASK on the matter; and a message a person writes in a
+    is attached to the matter; a `message` tool send the channel delivered (directly or
+    through `dispatch_action`) records one ASK on the matter, a failed one none; and a message a person writes in a
     conversation some open matter waits at is recorded as said (the list of those conversations is refreshed every
     minute).
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.

@@ -502,12 +502,23 @@ test("in a matter session the msg CLI and MCP send carry the matter; elsewhere n
 	assert.equal(other?.params.matter, undefined);
 });
 
-test("matterAsk: only a message-tool send inside a matter session of a served agent", () => {
+test("matterAsk: only a delivered message send (direct or through dispatch_action) inside a matter session of a served agent", () => {
 	const agents = new Set(["ada"]);
 	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" }; // OpenClaw keeps session keys lowercase
-	const send = { toolName: "message", params: { action: "send", target: "Line:Group:C9F", message: `${"x".repeat(70)}\nsecond` } };
-	assert.deepEqual(matterAsk(send, ctx, agents), { matter: "T2001", peer: "c9f", text: "x".repeat(60) });
-	assert.equal(matterAsk({ toolName: "message", params: { action: "react", target: "c9f" } }, ctx, agents), undefined);
+	const params = { action: "send", target: "Line:Group:C9F", message: `${"x".repeat(70)}\nsecond` };
+	// The LINE result as the message tool returns it: the receipt is JSON text.
+	const ok = { content: [{ type: "text", text: JSON.stringify({ channel: "line-personal", result: { messageId: "6439", conversationId: "c9f" } }) }] };
+	const send = { toolName: "message", params, result: ok };
+	const want = { matter: "T2001", peer: "c9f", text: "x".repeat(60) };
+	assert.deepEqual(matterAsk(send, ctx, agents), want);
+	assert.deepEqual(matterAsk({ toolName: "dispatch_action", params: { id: "message", args: params }, result: { content: [], details: { result: { details: { ok: true, messageId: "9105" } } } } }, ctx, agents), want);
+	// A send that failed (unknown target) or whose outcome is unreadable is not an ASK.
+	const failed = { content: [{ type: "text", text: JSON.stringify({ status: "error", tool: "message", error: "Unknown target \"conv_6c09\" for LINE Personal." }) }] };
+	assert.equal(matterAsk({ toolName: "dispatch_action", params: { id: "message", args: { ...params, target: "conv_6c09" } }, result: failed, error: "Unknown target" }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "message", params, result: failed }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "message", params }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "message", params: { action: "react", target: "c9f" }, result: ok }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "dispatch_action", params: { id: "matter_note", args: params }, result: ok }, ctx, agents), undefined);
 	assert.equal(matterAsk(send, { agentId: "ada", sessionKey: "agent:ada:msg:T01abc" }, agents), undefined);
 	assert.equal(matterAsk(send, ctx, new Set(["bob"])), undefined);
 });
@@ -587,8 +598,14 @@ test("asks and said are POSTed only from matter sessions and cached wheres", asy
 		await until(() => srv.seen.some((x) => x.url === "/api/matters/wheres"));
 		await new Promise((x) => setTimeout(x, 50)); // the cache is filled after the response is read
 		const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" };
-		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi\nthere" } }, ctx);
-		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:main" });
+		const ok = { content: [{ type: "text", text: JSON.stringify({ result: { messageId: "1" } }) }] };
+		const send = { action: "send", target: "user:U1", message: "hi\nthere" };
+		r.hooks.before_tool_call({ toolName: "message", params: send }, ctx);
+		r.hooks.after_tool_call({ toolName: "message", params: { ...send, target: "conv_x" }, error: "Unknown target" }, ctx);
+		// One send seen both as the dispatch_action call and as the message call inside it is one ASK.
+		r.hooks.after_tool_call({ toolName: "message", params: send, result: ok }, ctx);
+		r.hooks.after_tool_call({ toolName: "dispatch_action", params: { id: "message", args: send }, result: ok }, ctx);
+		r.hooks.after_tool_call({ toolName: "message", params: { ...send, message: "hi" }, result: ok }, { agentId: "ada", sessionKey: "agent:ada:main" });
 		r.hooks.message_received({ content: "x".repeat(150) }, { sessionKey: "agent:ada:line:group:c9f" });
 		r.hooks.message_received({ content: "no" }, { sessionKey: "agent:ada:line:group:other" });
 		await until(() => srv.seen.filter((x) => x.method === "POST").length === 2);
