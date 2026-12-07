@@ -182,10 +182,11 @@ test("shouldDrain: closes connections, waits for running triggers, then resolves
 	assert.deepEqual(readState(file).identities.a.queue, []);
 });
 
-/** Fake Mailbox for scheduled checks: the wake stream stays open and silent; /api/threads answers `threads`. */
+/** Fake Mailbox for scheduled checks: the wake stream stays open and silent; /api/threads answers `threads`; no matters (404). */
 async function pollMailbox(threads: unknown[]) {
 	const seen: Array<{ url?: string; auth?: string }> = [];
 	const server = createServer((req, res) => {
+		if (req.url?.startsWith("/api/matters")) return void res.writeHead(404).end();
 		if (req.url?.startsWith("/api/threads")) {
 			seen.push({ url: req.url, auth: req.headers.authorization });
 			res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ threads }));
@@ -291,7 +292,7 @@ test("a person identity (403 on the stream) is not retried and not polled; faile
 	await h2.stop();
 });
 
-test("matter events coalesce per matter and type; matter.done runs only with an origin", async () => {
+test("matter events coalesce per matter and type; matter.done runs only with an origin (matter.due: due.test.ts)", async () => {
 	let conn!: ServerResponse;
 	const mb = await fakeMailbox((res, _h, n) => {
 		if (n === 0) conn = res;
@@ -311,9 +312,9 @@ test("matter events coalesce per matter and type; matter.done runs only with an 
 	await until(() => conn !== undefined);
 	const ev = (id: number, type: string, matter: string, extra: object = {}) =>
 		`id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ type, agent: "a", thread_id: "", matter_id: matter, seq: 0, external: false, ...extra })}\n\n`;
-	conn.write(ev(1, "matter.due", "T2001"));
+	conn.write(ev(1, "matter.note", "T2001"));
 	await until(() => got.length === 1);
-	conn.write(ev(2, "matter.due", "T2001") + ev(3, "matter.due", "T2001") + ev(4, "matter.note", "T2001") + ev(5, "matter.due", "T2002"));
+	conn.write(ev(2, "matter.note", "T2001") + ev(3, "matter.note", "T2001") + ev(4, "matter.delivered", "T2001") + ev(5, "matter.note", "T2002"));
 	conn.write(ev(6, "matter.done", "T2003", { result: "done" }) + ev(7, "matter.done", "T2004", { result: "done", origin: "agent:a:main" }));
 	await until(() => readState(file).identities.a.cursor === 7);
 	release.resolve();

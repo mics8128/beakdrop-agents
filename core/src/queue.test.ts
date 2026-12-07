@@ -57,6 +57,7 @@ async function mailbox(threads: Record<string, FakeThread>) {
 		const url = new URL(req.url ?? "", "http://x");
 		const path = url.pathname;
 		const json = (v: unknown) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(v));
+		if (path === "/api/matters") return res.writeHead(404).end(); // a server without matters
 		if (path === "/api/threads") {
 			mb.polls++;
 			const list = Object.entries(threads).flatMap(([id, t]) => {

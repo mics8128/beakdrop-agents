@@ -52,12 +52,18 @@ agent. The agent reads the thread with the mailbox's own MCP server (`msg`).
   - `matter.due`, `matter.delivered` and `matter.note` events start a turn in session `matter:<T>` (created when
     missing): a fixed line ([`prompts/wake.md`](../prompts/wake.md)) plus the matter's card. `matter.done` is a report
     like a human thread's `thread.done`: it runs in the conversation that created the matter.
+  - **Due agenda** (0.11.0): matters due at about the same time are one turn, not one each, and the scheduled check
+    also finds matters the server sent no `matter.due` for (its daily limit); see
+    [PROTOCOL.md, Due agenda](../PROTOCOL.md#due-agenda-plugins). One due matter wakes `matter:<T>` as above; two or
+    more wake a new session `matter:due-<ms>` with one line per person they wait on plus every card. That session
+    attaches no thread and records no ASK by itself: the agent passes `matter` to `send` and uses `matter_update ask`.
   - Mail on a thread attached to exactly one matter, with no route, wakes `matter:<T>`; with several matters it wakes
     as before and the wake text lists them.
   - In a `matter:<T>` session the msg CLI gets `BEAKDROP_MATTER=<T>` and the MCP `send` gets `matter`, so the thread
     is attached to the matter; a `message` tool send records an ASK on the matter; and a message a person writes in a
     conversation some open matter waits at is recorded as said (the list of those conversations is refreshed every
-    minute).
+    minute). The said text starts with the sender's display name (`Name: message`), so in a group the card shows who
+    said it.
 - The cursor and pending work live in `<OpenClaw state dir>/beakdrop/openclaw-beakdrop.json`, so updates keep them.
 
 ## Install and update

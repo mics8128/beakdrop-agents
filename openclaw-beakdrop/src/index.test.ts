@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { WakeEvent } from "../../core/src/index.ts";
-import plugin, { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, matterAsk, noteAnswer, parseConfig, prompt, routeSessionKey, rulesFor, saidWhere, withRoute } from "./index.ts";
+import plugin, { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, matterAsk, noteAnswer, parseConfig, prompt, routeSessionKey, rulesFor, saidText, saidWhere, withRoute } from "./index.ts";
 import { RULES } from "./prompts.gen.ts";
 
 const quiet = { info() {}, warn() {}, error() {} };
@@ -466,6 +466,34 @@ test("matter.due/delivered/note wake session matter:<T> with a fixed line and th
 	assert.equal(bare.calls.length, 1);
 });
 
+test("a due agenda of several matters is one turn in a new matter:due-<ms> session with the group lines and every card", async () => {
+	const { api, calls } = fakeApi(async () => ({ ok: true }));
+	const trigger = makeTrigger(api, quiet, undefined, undefined, false, undefined, undefined, async (_a, m) => (m === "T3" ? undefined : `CARD ${m}`));
+	const due_matters = [
+		{ id: "T1", title: "a", due: 1, who: "Ann" },
+		{ id: "T2", title: "b", due: 2, who: "Ann" },
+		{ id: "T3", title: "c", due: 3, who: "" },
+	];
+	assert.equal(await trigger(matterEv({ matter_id: undefined, subject: undefined, due_matters })), "ok");
+	assert.equal(calls.length, 1);
+	const opts = calls[0].opts as Opts;
+	assert.match(opts.sessionKey, /^matter:due-\d+$/);
+	assert.equal(opts.createIfMissing, true);
+	const lines = calls[0].text.split("\n\n");
+	assert.match(lines[0], /^\[Matter\] 3 of your matters reached their due time: T1, T2, T3\./);
+	assert.match(lines[0], /\nWaiting on Ann: T1, T2\nWaiting on nobody: T3$/);
+	assert.deepEqual(lines.slice(1), ["CARD T1", "CARD T2", "T3"]); // an unreadable card leaves its number
+	// an odd matter id drops the whole agenda
+	assert.equal(await trigger(matterEv({ matter_id: undefined, due_matters: [...due_matters, { id: "T4;x", title: "", due: 4, who: "" }] })), "ok");
+	assert.equal(calls.length, 1);
+});
+
+test("saidText: the sender's display name (else the channel's sender) goes in front of the message", () => {
+	assert.equal(saidText({ content: "done", from: "line:U1", metadata: { senderName: "Sam\nW" } }), "Sam W: done");
+	assert.equal(saidText({ content: "done", from: "line:U1" }), "line:U1: done");
+	assert.equal(saidText({ content: "x".repeat(150) }), "x".repeat(100));
+});
+
 test("matter.done with an origin is a report through the conversation path; without one nothing runs", async () => {
 	const { api, calls } = fakeApi(async () => ({ ok: true }));
 	const trigger = makeTrigger(api, quiet, undefined, undefined, false, undefined, undefined, card);
@@ -589,14 +617,14 @@ test("asks and said are POSTed only from matter sessions and cached wheres", asy
 		const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" };
 		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi\nthere" } }, ctx);
 		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:main" });
-		r.hooks.message_received({ content: "x".repeat(150) }, { sessionKey: "agent:ada:line:group:c9f" });
+		r.hooks.message_received({ content: "x".repeat(150), metadata: { senderName: "Ann" } }, { sessionKey: "agent:ada:line:group:c9f" });
 		r.hooks.message_received({ content: "no" }, { sessionKey: "agent:ada:line:group:other" });
 		await until(() => srv.seen.filter((x) => x.method === "POST").length === 2);
 		await new Promise((x) => setTimeout(x, 50));
 		const posts = srv.seen.filter((x) => x.method === "POST");
 		assert.deepEqual(posts.map((x) => [x.url, x.auth, x.body]), [
 			["/api/matters/T2001/asks", "Bearer tok-ada", { peer: "u1", text: "hi" }],
-			["/api/matters/said", "Bearer tok-ada", { where: "session:agent:ada:line:group:c9f", text: "x".repeat(100) }],
+			["/api/matters/said", "Bearer tok-ada", { where: "session:agent:ada:line:group:c9f", text: `Ann: ${"x".repeat(95)}` }],
 		]);
 	} finally {
 		await r.service.stop();

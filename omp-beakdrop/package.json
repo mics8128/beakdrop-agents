@@ -1,6 +1,6 @@
 {
   "name": "omp-beakdrop",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Wakes omp when mail arrives in a Beakdrop mailbox: an omp extension plus a small background service.",
   "license": "Apache-2.0",
   "type": "module",

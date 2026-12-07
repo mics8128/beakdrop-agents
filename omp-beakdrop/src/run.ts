@@ -5,11 +5,13 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { isReport, type Logger, type TriggerResult, type WakeEvent } from "../../core/src/index.ts";
+import { duePrompt } from "../../core/src/due.ts";
 import { MATTER_TOOLS, matterCard } from "../../core/src/matter.ts";
 import { CARD_DIR, liveCards } from "./card.ts";
 import type { Config, Identity } from "./config.ts";
 import { deliver, SOCKET_DIR, socketPath } from "./direct.ts";
 import { dispatchPrompt, getThread, ownAddress, parseChoice, reply, runDispatcher } from "./dispatch.ts";
+import { WAKE } from "./prompts.gen.ts";
 import { MAILBOX_TOOLS, mcpTool, matterPrompt, routeSessionId, wakePrompt } from "./route.ts";
 
 /** Session file and its recorded cwd for an omp session id, or undefined when not found. */
@@ -173,9 +175,23 @@ export function runOmp(cfg: Config, p: Plan, signal: AbortSignal, log: Logger): 
 /**
  * A matter.* event: a new omp run whose prompt is a fixed line plus the matter's card. matter.done (only sent with an
  * origin) resumes the conversation the matter was created in when that is one of ours; the others get a new one. The
- * run's msg calls carry the matter (BEAKDROP_MATTER).
+ * run's msg calls carry the matter (BEAKDROP_MATTER). A matter.due for several matters (core's due agenda) is one new
+ * run with every card and no BEAKDROP_MATTER.
  */
 async function matterRun(cfg: Config, id: Identity, ev: WakeEvent, signal: AbortSignal, log: Logger): Promise<TriggerResult> {
+	const batch = ev.type === "matter.due" && Array.isArray(ev.due_matters) && ev.due_matters.length > 1 ? ev.due_matters : undefined;
+	if (batch) {
+		const head = duePrompt(batch, WAKE);
+		if (!head) {
+			log.warn("dropping a due agenda with an unexpected matter id", { id: ev.id });
+			return "ok";
+		}
+		const cards = await Promise.all(batch.map(m => matterCard({ url: cfg.url, token: id.token }, m.id)));
+		const p = plan(cfg, id, ev, log, [head, ...batch.map((m, i) => cards[i] ?? m.id)].join("\n\n"));
+		if (!p) return "ok";
+		log.info("waking omp for due matters", { id: ev.id, matters: batch.map(m => m.id) });
+		return runOmp(cfg, p, signal, log);
+	}
 	const line = matterPrompt(ev);
 	if (!line || (ev.type === "matter.done" && !isReport(ev))) {
 		log.warn("dropping matter event with an unexpected matter id or no origin", { id: ev.id });
