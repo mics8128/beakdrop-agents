@@ -3,12 +3,293 @@ import { join } from "node:path";
 
 // ../core/src/index.ts
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync as readFileSync2, renameSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+
+// ../core/src/matter.ts
+import { existsSync, readFileSync } from "node:fs";
+var MATTER_ID = /^T[0-9]{1,9}$/;
+var s = (description) => ({ type: "string", description });
+var strings = (description) => ({ type: "array", description, items: { type: "string" } });
+var id = s("Matter number, e.g. T2013");
+var wait = {
+  type: "object",
+  additionalProperties: false,
+  required: ["who", "where"],
+  properties: {
+    who: s("Who the matter waits on: a name, a mailbox identity, or 外部:<name>"),
+    where: s("Where: session:<key>, msg:<thread id>, voice:<device>, email:<address>, note:<text>, or any non-empty string"),
+    verify: s("How the answer is verified (optional)")
+  }
+};
+var waits = { type: "array", description: "Whom the matter waits on; on update the list replaces the old one (an entry with id keeps its asks)", items: wait };
+var ask = (what) => ({
+  type: "object",
+  additionalProperties: false,
+  required: ["wait", "text"],
+  properties: { wait: s("Wait id or who@where"), text: s(what) }
+});
+var obj = (properties, required) => ({ type: "object", additionalProperties: false, ...required ? { required } : {}, properties });
+var MATTER_TOOLS = [
+  {
+    name: "matter_add",
+    description: "Creates a matter (事) on the mailbox server; returns its card. The calling conversation and run are recorded as its origin.",
+    parameters: obj({
+      title: s("Matter title"),
+      due: s("Due time, 'YYYY-MM-DD HH:MM' (Asia/Taipei) or unix seconds"),
+      next: s("The next step"),
+      owner: s("Mailbox identity of the owner; default: the caller"),
+      requester: s("Mailbox identity that asked for it"),
+      detail: s("Background text"),
+      threads: strings("Thread ids the matter is attached to"),
+      waits,
+      note: s("First log entry")
+    }, ["title", "due", "next"])
+  },
+  {
+    name: "matter_list",
+    description: "Lists matters, one line each. Default: not closed, owned or requested by the caller.",
+    parameters: obj({
+      scope: { ...s("mine: owned or requested by the caller; all: every matter"), enum: ["mine", "all"] },
+      owner: s("Owner mailbox identity"),
+      requester: s("Requester mailbox identity"),
+      who: s("Matters waiting on this who"),
+      where: s("Matters waiting at this where"),
+      state: s("open, waiting, verifying, delivered, done, cancelled, or active (not closed; default)"),
+      overdue: { type: "boolean", description: "Only matters past their due time" },
+      thread: s("Matters attached to this thread id"),
+      q: s("Search in title, old numbers and T numbers"),
+      limit: { type: "number", description: "Maximum lines; default 100, at most 500" }
+    })
+  },
+  {
+    name: "matter_get",
+    description: "Returns the full card of a matter: fields, waits with asks and replies, threads, log.",
+    parameters: obj({ id }, ["id"])
+  },
+  {
+    name: "matter_update",
+    description: "Changes fields of a matter; only the owner or requester may. State delivered notifies the requester.",
+    parameters: obj({
+      id,
+      title: s("Matter title"),
+      owner: s("Owner mailbox identity"),
+      requester: s("Requester mailbox identity"),
+      due: s("Due time, 'YYYY-MM-DD HH:MM' (Asia/Taipei) or unix seconds"),
+      next: s("The next step"),
+      detail: s("Background text"),
+      state: { ...s("open, waiting, verifying or delivered"), enum: ["open", "waiting", "verifying", "delivered"] },
+      threads_add: strings("Thread ids to attach"),
+      threads_remove: strings("Thread ids to detach"),
+      waits,
+      ask: ask("Text asked"),
+      answer: ask("Text of the reply"),
+      note: s("A log entry")
+    }, ["id"])
+  },
+  {
+    name: "matter_note",
+    description: "Adds a log entry to a matter; anyone may. A note from outside the owner's department notifies the owner.",
+    parameters: obj({ id, text: s("Log entry") }, ["id", "text"])
+  },
+  {
+    name: "matter_close",
+    description: "Closes a matter as done or cancelled; only the owner or requester may. A matter with an origin reports back to its creator.",
+    parameters: obj({ id, result: { ...s("done or cancelled"), enum: ["done", "cancelled"] }, evidence: s("Evidence for done, or the reason for cancelled") }, ["id", "result", "evidence"])
+  }
+];
+var MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close.";
+function parseDirectory(text) {
+  const people = new Map;
+  const groups = new Map;
+  let section = "";
+  let heading = "";
+  let block;
+  for (const l of text.split(`
+`)) {
+    if (l.startsWith("## "))
+      section = l.slice(3).trim();
+    else if (l.startsWith("### "))
+      heading = l.slice(4).trim();
+    const open = /^<!-- members:(\w+) -->/.exec(l);
+    if (open)
+      groups.set(open[1], block = { name: heading, members: [] });
+    else if (l.startsWith("<!-- /members:"))
+      block = undefined;
+    else if (block && l.startsWith("- "))
+      block.members.push(l.slice(2).split("（")[0].trim());
+    else if (section === "人物" && l.startsWith("|")) {
+      const [who, real] = l.split("|").slice(1).map((c) => c.trim());
+      if (who && who !== "稱呼" && !/^:?-+:?$/.test(who))
+        people.set(who, real ?? "");
+    }
+  }
+  return { people, groups };
+}
+var str = (v) => typeof v === "string" ? v.trim() : "";
+function waitFacts(waits, env) {
+  if (!Array.isArray(waits))
+    return [];
+  let dir;
+  const out = [];
+  if (env.directoryFile) {
+    if (existsSync(env.directoryFile))
+      dir = parseDirectory(readFileSync(env.directoryFile, "utf8"));
+    else
+      out.push(`找誰.md 讀不到（${env.directoryFile}），人物表與群成員沒有核對`);
+  }
+  for (const w of waits) {
+    const who = str(w?.who);
+    const where = str(w?.where);
+    let name;
+    if (dir && who && !who.startsWith("外部")) {
+      name = [...dir.people.keys()].find((k) => k.toLowerCase() === who.toLowerCase());
+      if (!name && !env.agents?.has(who))
+        out.push(`「${who}」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：${[...dir.people.keys()].join("、")}`);
+    }
+    const key = where.startsWith("session:") ? where.slice(8) : undefined;
+    if (key && env.sessions && !env.sessions.has(key))
+      out.push(`${where} 不在本部門的對話清單`);
+    const gid = name && key ? /:group:([0-9a-z]+)$/i.exec(key)?.[1] : undefined;
+    const g = gid ? dir.groups.get(gid) : undefined;
+    const real = name ? dir.people.get(name) : undefined;
+    const has = (m) => m.includes(name) || !!real && m.includes(real);
+    if (g && !has(g.members)) {
+      const at = [...dir.groups.values()].filter((x) => has(x.members)).map((x) => x.name);
+      out.push(`${name} 不在「${g.name}」群（找誰.md 成員）；他在：${at.join("、") || "（名冊上沒有他在的群）"}`);
+    }
+  }
+  return out;
+}
+var ADD = ["title", "due", "next", "owner", "requester", "detail", "threads", "waits", "note"];
+var UPDATE = ["title", "owner", "requester", "due", "next", "detail", "state", "threads_add", "threads_remove", "waits", "ask", "answer", "note"];
+var LIST = ["scope", "owner", "requester", "who", "where", "state", "thread", "q", "limit"];
+var pick = (p, keys) => Object.fromEntries(keys.filter((k) => p[k] !== undefined).map((k) => [k, p[k]]));
+function matterId(v) {
+  const m = /^T?([0-9]{1,9})$/i.exec(str(v));
+  if (!m)
+    throw new Error(`'${str(v)}' is not a matter number (T2013)`);
+  return `T${m[1]}`;
+}
+async function call(env, method, path, body) {
+  const res = await fetch(`${env.url.replace(/\/+$/, "")}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${env.token}`, ...body === undefined ? {} : { "Content-Type": "application/json" } },
+    ...body === undefined ? {} : { body: JSON.stringify(body) }
+  });
+  const json = await res.json().catch(() => ({}));
+  const text = typeof json.text === "string" ? json.text : typeof json.error === "string" ? json.error : `HTTP ${res.status}`;
+  if (!res.ok)
+    throw new Error(text);
+  return text;
+}
+async function runMatterTool(name, p, env) {
+  let text;
+  let facts = [];
+  switch (name) {
+    case "matter_add":
+      text = await call(env, "POST", "/api/matters", { ...pick(p, ADD), ...env.origin ? { origin: env.origin } : {}, ...env.originRun ? { origin_run: env.originRun } : {} });
+      facts = waitFacts(p.waits, env);
+      break;
+    case "matter_list": {
+      const q = new URLSearchParams(Object.entries(pick(p, LIST)).map(([k, v]) => [k, String(v)]));
+      if (p.overdue === true)
+        q.set("overdue", "1");
+      text = await call(env, "GET", `/api/matters?${q}`);
+      break;
+    }
+    case "matter_get":
+      text = await call(env, "GET", `/api/matters/${matterId(p.id)}`);
+      break;
+    case "matter_update":
+      text = await call(env, "PATCH", `/api/matters/${matterId(p.id)}`, pick(p, UPDATE));
+      facts = waitFacts(p.waits, env);
+      break;
+    case "matter_note":
+      text = await call(env, "POST", `/api/matters/${matterId(p.id)}/notes`, { text: p.text });
+      break;
+    case "matter_close":
+      text = await call(env, "POST", `/api/matters/${matterId(p.id)}/close`, { result: p.result, evidence: p.evidence });
+      break;
+    default:
+      throw new Error(`unknown matter tool ${name}`);
+  }
+  return [text, ...facts].join(`
+`);
+}
+async function matterCard(env, matter) {
+  try {
+    return await call(env, "GET", `/api/matters/${matter}`);
+  } catch {
+    return;
+  }
+}
+
+// ../core/src/due.ts
+var DUE_TIMES = {
+  gatherMs: 2 * 60000,
+  gapMs: 10 * 60000,
+  max: 12
+};
+var str2 = (v) => typeof v === "string" ? v : "";
+async function list(base, token, client, query, signal) {
+  const res = await fetch(`${base}/api/matters?${query}`, { headers: { Authorization: `Bearer ${token}`, "X-Wake-Client": client }, signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) });
+  if (!res.ok)
+    throw new Error(`HTTP ${res.status}`);
+  const body = await res.json();
+  return Array.isArray(body.matters) ? body.matters : [];
+}
+async function overdue(base, token, agent, client, signal) {
+  const a = encodeURIComponent(agent);
+  const [owned, delivered] = await Promise.all([
+    list(base, token, client, `scope=all&owner=${a}&overdue=1&limit=500`, signal),
+    list(base, token, client, `scope=all&requester=${a}&state=delivered&overdue=1&limit=500`, signal)
+  ]);
+  const out = new Map;
+  for (const m of [...owned.filter((m) => m.state !== "delivered"), ...delivered]) {
+    const id = str2(m.id);
+    if (!MATTER_ID.test(id) || typeof m.due !== "number" || !Number.isSafeInteger(m.due))
+      continue;
+    const who = Array.isArray(m.waits) ? str2(m.waits.find((w) => str2(w?.who))?.who) : "";
+    out.set(id, { id, title: str2(m.title), due: m.due, who, updated: typeof m.updated_at === "number" ? m.updated_at : 0 });
+  }
+  return [...out.values()];
+}
+function pickDue(all, handled, max) {
+  const open = all.filter((m) => handled[m.id] !== m.due && m.updated < m.due);
+  const first = new Map;
+  for (const m of open)
+    first.set(m.who, Math.min(first.get(m.who) ?? Infinity, m.due));
+  open.sort((a, b) => first.get(a.who) - first.get(b.who) || a.who.localeCompare(b.who) || a.due - b.due || a.id.localeCompare(b.id));
+  return { take: open.slice(0, max).map(({ updated: _, ...m }) => m), more: open.length > max };
+}
+function pruneHandled(handled, all) {
+  const now = new Map(all.map((m) => [m.id, m.due]));
+  for (const id of Object.keys(handled))
+    if (now.get(id) !== handled[id])
+      delete handled[id];
+}
+function duePrompt(matters, t) {
+  if (!matters.every((m) => MATTER_ID.test(m.id)))
+    return;
+  const groups = new Map;
+  for (const m of matters) {
+    const who = m.who.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+    groups.set(who, [...groups.get(who) ?? [], m.id]);
+  }
+  const fill = (s, vars) => s.replace(/\{(\w+)\}/g, (k, n) => vars[n] ?? k);
+  const lines = [fill(t.matter_due_batch, { count: String(matters.length), matters: matters.map((m) => m.id).join(", ") })];
+  for (const [who, ids] of groups)
+    lines.push(who ? fill(t.matter_due_group, { who, matters: ids.join(", ") }) : fill(t.matter_due_nobody, { matters: ids.join(", ") }));
+  return lines.join(`
+`);
+}
+
+// ../core/src/index.ts
 var PROTOCOL_VERSION = 3;
 var isSla = (t) => t.startsWith("thread.sla_");
 var isMatter = (t) => t.startsWith("matter.");
-var keyOf = (ev) => ev.matter_id || ev.thread_id;
+var keyOf = (ev) => ev.due_batch ? "\x00due" : ev.matter_id || ev.thread_id;
 var isReport = (ev) => (ev.type === "matter.done" || ev.type === "thread.done" && ev.human === true) && typeof ev.origin === "string" && ev.origin !== "";
 var RETRY_DELAYS_MS = [60000, 5 * 60000, 15 * 60000];
 var DEFAULT_POLL_MINUTES = 30;
@@ -27,7 +308,7 @@ var consoleLog = {
 function loadState(file, log = consoleLog) {
   let raw;
   try {
-    raw = readFileSync(file, "utf8");
+    raw = readFileSync2(file, "utf8");
   } catch {
     return { version: 1, identities: {} };
   }
@@ -77,12 +358,15 @@ function startWake(options) {
   const humanPool = perAgent > 0 ? o.perAgentHuman ?? 0 : 0;
   const isHuman = (ev) => humanPool > 0 && ev.human === true;
   const times = { ...QUEUE_TIMES, ...o.queueTimes };
+  const dueTimes = { ...DUE_TIMES, ...o.dueTimes };
   const tokens = new Map(o.identities.map((i) => [i.agent, i.token]));
   const state = loadState(o.stateFile, log);
   for (const { agent } of o.identities)
     state.identities[agent] ??= { queue: [] };
   for (const [agent, ids] of Object.entries(state.identities)) {
     ids.queue = ids.queue.filter((it) => {
+      if (it.event.type === "matter.due" && !it.event.due_batch)
+        return false;
       if (!it.running)
         return true;
       it.running = false;
@@ -122,6 +406,9 @@ function startWake(options) {
         delete ids.unanswered[ev.thread_id];
       if (isReport(ev))
         ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
+    } else if (ev.type === "matter.due") {
+      enqueueDue(agent, ev.id, Date.now() + dueTimes.gatherMs);
+      return;
     } else if (ev.type === "matter.done" && !isReport(ev)) {} else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type) || isMatter(ev.type)) {
       const urgent = perAgent > 0 && fromStream;
       const nextAt = Date.now() + (urgent && !isHuman(ev) ? times.urgentDelayMs : 0);
@@ -136,6 +423,57 @@ function startWake(options) {
     }
     save();
     pump();
+  }
+  function enqueueDue(agent, id, at) {
+    const ids = state.identities[agent];
+    const nextAt = Math.max(at, (ids.dueAt ?? 0) + dueTimes.gapMs);
+    const waiting = ids.queue.find((it) => !it.running && it.event.due_batch);
+    if (waiting)
+      waiting.nextAt = Math.min(waiting.nextAt, nextAt);
+    else
+      ids.queue.push({ event: { id, type: "matter.due", agent, thread_id: "", seq: 0, external: false, due_batch: true }, attempts: 0, nextAt });
+    save();
+    pump();
+  }
+  async function pollDue(agent, token) {
+    const ids = state.identities[agent];
+    if (ids.queue.some((it) => it.event.due_batch))
+      return;
+    try {
+      const all = await overdue(base, token, agent, o.client, connAbort.signal);
+      dueFailing.delete(agent);
+      pruneHandled(ids.due ??= {}, all);
+      if (pickDue(all, ids.due, 1).take.length)
+        enqueueDue(agent, 0, Date.now());
+      else
+        save();
+    } catch (e) {
+      if (connAbort.signal.aborted || dueFailing.has(agent))
+        return;
+      dueFailing.add(agent);
+      log.warn("matter due check failed", { agent, error: String(e) });
+    }
+  }
+  const dueFailing = new Set;
+  async function runDue(agent, ids, it) {
+    const all = await overdue(base, tokens.get(agent), agent, o.client, runAbort.signal);
+    const handled = ids.due ??= {};
+    pruneHandled(handled, all);
+    const { take, more } = pickDue(all, handled, dueTimes.max);
+    if (!take.length)
+      return "ok";
+    ids.dueAt = Date.now();
+    const one = take.length === 1 ? take[0] : undefined;
+    const ev = { id: it.event.id, type: "matter.due", agent, thread_id: "", seq: 0, external: false, ...one ? { matter_id: one.id, subject: one.title } : { due_matters: take } };
+    log.info("due agenda", { agent, matters: take.map((m) => m.id), more });
+    const result = await o.trigger(ev, runAbort.signal);
+    if (result === "ok") {
+      for (const m of take)
+        handled[m.id] = m.due;
+      if (more)
+        ids.queue.push({ event: { ...it.event, id: 0 }, attempts: 0, nextAt: Date.now() });
+    }
+    return result;
   }
   async function poll(agent, token) {
     try {
@@ -230,8 +568,10 @@ function startWake(options) {
       await sleep(jitter(wait), connAbort.signal);
       if (connAbort.signal.aborted || draining)
         return;
-      if (!noWake.has(agent))
+      if (!noWake.has(agent)) {
         await poll(agent, token);
+        await pollDue(agent, token);
+      }
       wait = minutes * 60000;
     }
   }
@@ -275,7 +615,7 @@ function startWake(options) {
       let result = "ok";
       if (!settledAlready && !runAbort.signal.aborted) {
         try {
-          result = await o.trigger(ev, runAbort.signal);
+          result = ev.due_batch ? await runDue(agent, ids, it) : await o.trigger(ev, runAbort.signal);
         } catch (e) {
           log.warn("trigger failed", { agent, event: ev.id, error: String(e) });
           result = "retry";
@@ -494,225 +834,6 @@ ${val}` : val;
   return { stop: () => end(true).then(() => done), done };
 }
 
-// ../core/src/matter.ts
-import { existsSync, readFileSync as readFileSync2 } from "node:fs";
-var MATTER_ID = /^T[0-9]{1,9}$/;
-var s = (description) => ({ type: "string", description });
-var strings = (description) => ({ type: "array", description, items: { type: "string" } });
-var id = s("Matter number, e.g. T2013");
-var wait = {
-  type: "object",
-  additionalProperties: false,
-  required: ["who", "where"],
-  properties: {
-    who: s("Who the matter waits on: a name, a mailbox identity, or 外部:<name>"),
-    where: s("Where: session:<key>, msg:<thread id>, voice:<device>, email:<address>, note:<text>, or any non-empty string"),
-    verify: s("How the answer is verified (optional)")
-  }
-};
-var waits = { type: "array", description: "Whom the matter waits on; on update the list replaces the old one (an entry with id keeps its asks)", items: wait };
-var ask = (what) => ({
-  type: "object",
-  additionalProperties: false,
-  required: ["wait", "text"],
-  properties: { wait: s("Wait id or who@where"), text: s(what) }
-});
-var obj = (properties, required) => ({ type: "object", additionalProperties: false, ...required ? { required } : {}, properties });
-var MATTER_TOOLS = [
-  {
-    name: "matter_add",
-    description: "Creates a matter (事) on the mailbox server; returns its card. The calling conversation and run are recorded as its origin.",
-    parameters: obj({
-      title: s("Matter title"),
-      due: s("Due time, 'YYYY-MM-DD HH:MM' (Asia/Taipei) or unix seconds"),
-      next: s("The next step"),
-      owner: s("Mailbox identity of the owner; default: the caller"),
-      requester: s("Mailbox identity that asked for it"),
-      detail: s("Background text"),
-      threads: strings("Thread ids the matter is attached to"),
-      waits,
-      note: s("First log entry")
-    }, ["title", "due", "next"])
-  },
-  {
-    name: "matter_list",
-    description: "Lists matters, one line each. Default: not closed, owned or requested by the caller.",
-    parameters: obj({
-      scope: { ...s("mine: owned or requested by the caller; all: every matter"), enum: ["mine", "all"] },
-      owner: s("Owner mailbox identity"),
-      requester: s("Requester mailbox identity"),
-      who: s("Matters waiting on this who"),
-      where: s("Matters waiting at this where"),
-      state: s("open, waiting, verifying, delivered, done, cancelled, or active (not closed; default)"),
-      overdue: { type: "boolean", description: "Only matters past their due time" },
-      thread: s("Matters attached to this thread id"),
-      q: s("Search in title, old numbers and T numbers"),
-      limit: { type: "number", description: "Maximum lines; default 100, at most 500" }
-    })
-  },
-  {
-    name: "matter_get",
-    description: "Returns the full card of a matter: fields, waits with asks and replies, threads, log.",
-    parameters: obj({ id }, ["id"])
-  },
-  {
-    name: "matter_update",
-    description: "Changes fields of a matter; only the owner or requester may. State delivered notifies the requester.",
-    parameters: obj({
-      id,
-      title: s("Matter title"),
-      owner: s("Owner mailbox identity"),
-      requester: s("Requester mailbox identity"),
-      due: s("Due time, 'YYYY-MM-DD HH:MM' (Asia/Taipei) or unix seconds"),
-      next: s("The next step"),
-      detail: s("Background text"),
-      state: { ...s("open, waiting, verifying or delivered"), enum: ["open", "waiting", "verifying", "delivered"] },
-      threads_add: strings("Thread ids to attach"),
-      threads_remove: strings("Thread ids to detach"),
-      waits,
-      ask: ask("Text asked"),
-      answer: ask("Text of the reply"),
-      note: s("A log entry")
-    }, ["id"])
-  },
-  {
-    name: "matter_note",
-    description: "Adds a log entry to a matter; anyone may. A note from outside the owner's department notifies the owner.",
-    parameters: obj({ id, text: s("Log entry") }, ["id", "text"])
-  },
-  {
-    name: "matter_close",
-    description: "Closes a matter as done or cancelled; only the owner or requester may. A matter with an origin reports back to its creator.",
-    parameters: obj({ id, result: { ...s("done or cancelled"), enum: ["done", "cancelled"] }, evidence: s("Evidence for done, or the reason for cancelled") }, ["id", "result", "evidence"])
-  }
-];
-var MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close.";
-function parseDirectory(text) {
-  const people = new Map;
-  const groups = new Map;
-  let section = "";
-  let heading = "";
-  let block;
-  for (const l of text.split(`
-`)) {
-    if (l.startsWith("## "))
-      section = l.slice(3).trim();
-    else if (l.startsWith("### "))
-      heading = l.slice(4).trim();
-    const open = /^<!-- members:(\w+) -->/.exec(l);
-    if (open)
-      groups.set(open[1], block = { name: heading, members: [] });
-    else if (l.startsWith("<!-- /members:"))
-      block = undefined;
-    else if (block && l.startsWith("- "))
-      block.members.push(l.slice(2).split("（")[0].trim());
-    else if (section === "人物" && l.startsWith("|")) {
-      const [who, real] = l.split("|").slice(1).map((c) => c.trim());
-      if (who && who !== "稱呼" && !/^:?-+:?$/.test(who))
-        people.set(who, real ?? "");
-    }
-  }
-  return { people, groups };
-}
-var str = (v) => typeof v === "string" ? v.trim() : "";
-function waitFacts(waits, env) {
-  if (!Array.isArray(waits))
-    return [];
-  let dir;
-  const out = [];
-  if (env.directoryFile) {
-    if (existsSync(env.directoryFile))
-      dir = parseDirectory(readFileSync2(env.directoryFile, "utf8"));
-    else
-      out.push(`找誰.md 讀不到（${env.directoryFile}），人物表與群成員沒有核對`);
-  }
-  for (const w of waits) {
-    const who = str(w?.who);
-    const where = str(w?.where);
-    let name;
-    if (dir && who && !who.startsWith("外部")) {
-      name = [...dir.people.keys()].find((k) => k.toLowerCase() === who.toLowerCase());
-      if (!name && !env.agents?.has(who))
-        out.push(`「${who}」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：${[...dir.people.keys()].join("、")}`);
-    }
-    const key = where.startsWith("session:") ? where.slice(8) : undefined;
-    if (key && env.sessions && !env.sessions.has(key))
-      out.push(`${where} 不在本部門的對話清單`);
-    const gid = name && key ? /:group:([0-9a-z]+)$/i.exec(key)?.[1] : undefined;
-    const g = gid ? dir.groups.get(gid) : undefined;
-    const real = name ? dir.people.get(name) : undefined;
-    const has = (m) => m.includes(name) || !!real && m.includes(real);
-    if (g && !has(g.members)) {
-      const at = [...dir.groups.values()].filter((x) => has(x.members)).map((x) => x.name);
-      out.push(`${name} 不在「${g.name}」群（找誰.md 成員）；他在：${at.join("、") || "（名冊上沒有他在的群）"}`);
-    }
-  }
-  return out;
-}
-var ADD = ["title", "due", "next", "owner", "requester", "detail", "threads", "waits", "note"];
-var UPDATE = ["title", "owner", "requester", "due", "next", "detail", "state", "threads_add", "threads_remove", "waits", "ask", "answer", "note"];
-var LIST = ["scope", "owner", "requester", "who", "where", "state", "thread", "q", "limit"];
-var pick = (p, keys) => Object.fromEntries(keys.filter((k) => p[k] !== undefined).map((k) => [k, p[k]]));
-function matterId(v) {
-  const m = /^T?([0-9]{1,9})$/i.exec(str(v));
-  if (!m)
-    throw new Error(`'${str(v)}' is not a matter number (T2013)`);
-  return `T${m[1]}`;
-}
-async function call(env, method, path, body) {
-  const res = await fetch(`${env.url.replace(/\/+$/, "")}${path}`, {
-    method,
-    headers: { Authorization: `Bearer ${env.token}`, ...body === undefined ? {} : { "Content-Type": "application/json" } },
-    ...body === undefined ? {} : { body: JSON.stringify(body) }
-  });
-  const json = await res.json().catch(() => ({}));
-  const text = typeof json.text === "string" ? json.text : typeof json.error === "string" ? json.error : `HTTP ${res.status}`;
-  if (!res.ok)
-    throw new Error(text);
-  return text;
-}
-async function runMatterTool(name, p, env) {
-  let text;
-  let facts = [];
-  switch (name) {
-    case "matter_add":
-      text = await call(env, "POST", "/api/matters", { ...pick(p, ADD), ...env.origin ? { origin: env.origin } : {}, ...env.originRun ? { origin_run: env.originRun } : {} });
-      facts = waitFacts(p.waits, env);
-      break;
-    case "matter_list": {
-      const q = new URLSearchParams(Object.entries(pick(p, LIST)).map(([k, v]) => [k, String(v)]));
-      if (p.overdue === true)
-        q.set("overdue", "1");
-      text = await call(env, "GET", `/api/matters?${q}`);
-      break;
-    }
-    case "matter_get":
-      text = await call(env, "GET", `/api/matters/${matterId(p.id)}`);
-      break;
-    case "matter_update":
-      text = await call(env, "PATCH", `/api/matters/${matterId(p.id)}`, pick(p, UPDATE));
-      facts = waitFacts(p.waits, env);
-      break;
-    case "matter_note":
-      text = await call(env, "POST", `/api/matters/${matterId(p.id)}/notes`, { text: p.text });
-      break;
-    case "matter_close":
-      text = await call(env, "POST", `/api/matters/${matterId(p.id)}/close`, { result: p.result, evidence: p.evidence });
-      break;
-    default:
-      throw new Error(`unknown matter tool ${name}`);
-  }
-  return [text, ...facts].join(`
-`);
-}
-async function matterCard(env, matter) {
-  try {
-    return await call(env, "GET", `/api/matters/${matter}`);
-  } catch {
-    return;
-  }
-}
-
 // src/prompts.gen.ts
 var RULES = `# Mailbox rules
 A thread is a work item: its assignee owns it; done closes it. New mail reopens a done thread.
@@ -746,6 +867,10 @@ Message your owner privately on Telegram now, in one message with these facts. Y
 Read the whole thread, then answer them in a few sentences: the result, or what they still need to do. No mail, no done: the thread is already closed.`,
   origin_unknown: "not known; say so plainly and use the conversation the person last wrote in",
   matter_due: '[Matter] {matter_id} ("{subject}") reached its due time.',
+  matter_due_batch: `[Matter] {count} of your matters reached their due time: {matters}. One turn covers them all; their cards follow.
+Handle each one in this turn. A person several of them wait on gets one message that asks everything at once.`,
+  matter_due_group: "Waiting on {who}: {matters}",
+  matter_due_nobody: "Waiting on nobody: {matters}",
   matter_delivered: '[Matter] {matter_id} ("{subject}") was marked delivered by its owner.',
   matter_note: '[Matter] {matter_id} ("{subject}") has a new note.',
   matter_report: '[Matter] {matter_id} ("{subject}") closed as {result}. This turn runs in the conversation the matter was created from ({origin}); your reply here goes to the person there.',
@@ -753,7 +878,7 @@ Read the whole thread, then answer them in a few sentences: the result, or what 
 };
 
 // src/index.ts
-var VERSION = "0.10.2";
+var VERSION = "0.11.0";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
@@ -830,17 +955,27 @@ function makeTrigger(api, log, agentIdOf = (a) => a, inFlight = new Set, wait = 
       return "ok";
     }
     const matter = isMatterEvent(ev);
-    const subject = matter ? ev.matter_id ?? "" : ev.thread_id;
-    if (matter ? !MATTER_ID.test(subject) : !THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) {
+    const batch = ev.type === "matter.due" && Array.isArray(ev.due_matters) && ev.due_matters.length > 1 ? ev.due_matters : undefined;
+    const subject = batch ? `due-${Date.now()}` : matter ? ev.matter_id ?? "" : ev.thread_id;
+    const head = batch ? duePrompt(batch, WAKE) : undefined;
+    if (batch ? !head : matter ? !MATTER_ID.test(subject) : !THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) {
       log.error("dropping event with unexpected thread id, matter id or seq", { agent: ev.agent, event: ev.id });
       return "ok";
     }
     if (ev.type === "matter.done" && !isReport(ev))
       return "ok";
     const agentId = agentIdOf(ev.agent);
-    const card = matter ? await cardOf(ev.agent, subject) : undefined;
-    const text = prompt(ev) + (card ? `
+    let text;
+    if (batch) {
+      const cards = await Promise.all(batch.map((m) => cardOf(ev.agent, m.id)));
+      text = [head, ...batch.map((m, i) => cards[i] ?? m.id)].join(`
+
+`);
+    } else {
+      const card = matter ? await cardOf(ev.agent, subject) : undefined;
+      text = prompt(ev) + (card ? `
 ${card}` : "");
+    }
     const enqueue = async (sessionKey, routed, delivery, body = text) => {
       if (ev.human === true)
         humanUntil.set(sessionKey, Date.now() + HUMAN_MS);
@@ -1006,6 +1141,11 @@ function saidWhere(ctx, wheres) {
   const where = `session:${ctx.sessionKey}`;
   return agentId && wheres.get(agentId)?.has(where) ? { agentId, where } : undefined;
 }
+function saidText(event) {
+  const name = [event.metadata?.senderName, event.from].find((v) => typeof v === "string" && v.trim() !== "");
+  const who = clean(name, 40);
+  return (who ? `${who}: ${event.content ?? ""}` : event.content ?? "").slice(0, 100);
+}
 async function sessionsOf(api, agentId) {
   try {
     const rows = await api.runtime.agent?.session?.listSessionEntriesAsync({ agentId });
@@ -1079,7 +1219,7 @@ var src_default = {
       api.on("message_received", (event, ctx) => {
         const hit = saidWhere(ctx, wheres);
         if (hit && typeof event.content === "string")
-          post(hit.agentId, "/api/matters/said", { where: hit.where, text: event.content.slice(0, 100) });
+          post(hit.agentId, "/api/matters/said", { where: hit.where, text: saidText(event) });
       });
     }
     api.registerTool((ctx) => {
@@ -1172,6 +1312,7 @@ export {
   routeFor,
   routeSessionKey,
   rulesFor,
+  saidText,
   saidWhere,
   withRoute
 };
