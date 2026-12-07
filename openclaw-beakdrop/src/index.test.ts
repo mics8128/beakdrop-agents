@@ -492,7 +492,7 @@ test("mail on a thread attached to one matter (no route) wakes matter:<T>; sever
 
 test("in a matter session the msg CLI and MCP send carry the matter; elsewhere nothing is added", () => {
 	const agents = new Set(["ada"]);
-	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" }; // OpenClaw keeps session keys lowercase
 	const exec = withRoute({ toolName: "exec", params: { command: "msg send x", env: { BEAKDROP_MATTER: "T1" } } }, ctx, agents);
 	assert.equal((exec?.params.env as Record<string, string>).BEAKDROP_MATTER, "T2001");
 	const send = withRoute({ toolName: "msg__send", params: { body: "x", matter: "T9" } }, ctx, agents);
@@ -504,7 +504,7 @@ test("in a matter session the msg CLI and MCP send carry the matter; elsewhere n
 
 test("matterAsk: only a message-tool send inside a matter session of a served agent", () => {
 	const agents = new Set(["ada"]);
-	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" }; // OpenClaw keeps session keys lowercase
 	const send = { toolName: "message", params: { action: "send", target: "Line:Group:C9F", message: `${"x".repeat(70)}\nsecond` } };
 	assert.deepEqual(matterAsk(send, ctx, agents), { matter: "T2001", peer: "c9f", text: "x".repeat(60) });
 	assert.equal(matterAsk({ toolName: "message", params: { action: "react", target: "c9f" } }, ctx, agents), undefined);
@@ -586,7 +586,7 @@ test("asks and said are POSTed only from matter sessions and cached wheres", asy
 	try {
 		await until(() => srv.seen.some((x) => x.url === "/api/matters/wheres"));
 		await new Promise((x) => setTimeout(x, 50)); // the cache is filled after the response is read
-		const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:T2001" };
+		const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" };
 		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi\nthere" } }, ctx);
 		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:main" });
 		r.hooks.message_received({ content: "x".repeat(150) }, { sessionKey: "agent:ada:line:group:c9f" });
