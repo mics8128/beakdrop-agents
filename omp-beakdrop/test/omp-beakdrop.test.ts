@@ -123,7 +123,7 @@ describe("plan", () => {
 	const c = cfg();
 	const id = c.identities[0]!;
 	const mailbox = ["mcp__msg_inbox", "mcp__msg_read", "mcp__msg_send", "mcp__msg_done", "mcp__msg_wait"];
-	const matter = ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"];
+	const matter = ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close", "who_directory"];
 	const allowed = (argv: string[]) => {
 		const o = JSON.parse(readFileSync(argv[argv.indexOf("--config") + 1]!, "utf8"));
 		expect(o.tools.approvalMode).toBe("always-ask");
@@ -646,6 +646,6 @@ describe("matters", () => {
 	test("the matter tools are registered and call the server as the identity of the session's directory", async () => {
 		const tools: any[] = [];
 		install({ on() {}, sendUserMessage() {}, registerTool: (t: unknown) => void tools.push(t) } as unknown as Pi, join(dir, "socks-m"), join(dir, "cards-m"));
-		expect(tools.map(t => t.name)).toEqual(["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"]);
+		expect(tools.map(t => t.name)).toEqual(["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close", "who_directory"]);
 	});
 });

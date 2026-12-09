@@ -13,11 +13,12 @@
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, isReport, startWake } from "../../core/src/index.ts";
 import { duePrompt } from "../../core/src/due.ts";
+import { watchDirectory } from "../../core/src/directory.ts";
 import { MATTER_GUIDANCE, MATTER_ID, MATTER_TOOLS, matterCard, runMatterTool } from "../../core/src/matter.ts";
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.11.0";
+export const VERSION = "0.12.0";
 const ID = "openclaw-beakdrop";
 
 /** Where OpenClaw sends a session event's reply (a channel route target). */
@@ -60,6 +61,11 @@ export interface ToolCallEvent {
 	toolName: string;
 	params: Record<string, unknown>;
 }
+/** after_tool_call: the call with its outcome (either may be missing). */
+export interface ToolResultEvent extends ToolCallEvent {
+	result?: unknown;
+	error?: string;
+}
 export interface ToolCtx {
 	agentId?: string;
 	sessionKey?: string;
@@ -79,6 +85,7 @@ interface PluginApi extends EnqueueApi {
 	pluginConfig?: unknown;
 	logger: PluginLogger;
 	on(hook: "before_tool_call", handler: (event: ToolCallEvent, ctx: ToolCtx) => { params: Record<string, unknown> } | undefined): void;
+	on(hook: "after_tool_call", handler: (event: ToolResultEvent, ctx: ToolCtx) => void): void;
 	on(hook: "message_received", handler: (event: MessageEvent, ctx: ToolCtx & { channelId?: string }) => void): void;
 	registerTool(factory: (ctx: ToolCtx) => MatterTool[] | null, opts: { names: string[]; promptGuidance: string }): void;
 	on(hook: "before_prompt_build", handler: (event: unknown, ctx: ToolCtx) => { appendSystemContext: string } | undefined): void;
@@ -100,8 +107,10 @@ interface Config {
 	perAgent?: number;
 	/** With perAgent: human-request turns at once per mailbox, in their own pool; 0 or unset: no separate pool. */
 	perAgentHuman?: number;
-	/** Markdown file with the people table and group members; wait names and groups are checked against it (facts only). */
+	/** Markdown file with the people table and group members (找誰.md); matter waits must name someone in it or an internal mailbox. */
 	directoryFile?: string;
+	/** Mailbox identity (one of identities) that owns directoryFile: this Gateway checks it every minute and opens a matter for it while it fails. */
+	directoryOwner?: string;
 }
 
 /** Key of a thread with a turn handed to OpenClaw that has not settled yet; scheduled checks skip these. */
@@ -410,14 +419,34 @@ export function noteAnswer(event: ToolCallEvent, ctx: ToolCtx, answered: Map<str
 	if (peer) answered.set(peer, now);
 }
 
+/** A messageId anywhere in a tool result (objects, or JSON text inside them): the channel took the message. */
+function delivered(v: unknown, depth = 0): boolean {
+	if (depth > 6) return false;
+	if (typeof v === "string") {
+		if (!v.includes("messageId")) return false;
+		try {
+			return delivered(JSON.parse(v), depth + 1);
+		} catch {
+			return false;
+		}
+	}
+	if (Array.isArray(v)) return v.some((x) => delivered(x, depth + 1));
+	if (!isObject(v)) return false;
+	const id = v.messageId;
+	return (typeof id === "string" && id !== "") || typeof id === "number" || Object.values(v).some((x) => delivered(x, depth + 1));
+}
+
 /**
- * before_tool_call in a matter session: a message-tool send is recorded on the matter as an ASK to its target
- * (peer: lowercase, channel prefix removed; text: first line, 60 characters).
+ * after_tool_call in a matter session: a delivered message send (the message tool, or dispatch_action calling it) is
+ * recorded on the matter as an ASK to its target (peer: lowercase, channel prefix removed; text: first line, 60
+ * characters). A failed send, or one whose outcome is unreadable, is not.
  */
-export function matterAsk(event: ToolCallEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { matter: string; peer: string; text: string } | undefined {
-	const p = event.params;
+export function matterAsk(event: ToolResultEvent, ctx: ToolCtx, agents: ReadonlySet<string>): { matter: string; peer: string; text: string } | undefined {
 	const matter = ctx.agentId && agents.has(ctx.agentId) && ctx.sessionKey ? matterOf(ctx.agentId, ctx.sessionKey) : undefined;
-	if (!matter || event.toolName !== "message" || (p.action ?? "send") !== "send") return undefined;
+	const viaDispatch = event.toolName === "dispatch_action" && event.params.id === "message" && isObject(event.params.args);
+	if (!matter || (event.toolName !== "message" && !viaDispatch) || event.error || !delivered(event.result)) return undefined;
+	const p = viaDispatch ? (event.params.args as Record<string, unknown>) : event.params;
+	if ((p.action ?? "send") !== "send") return undefined;
 	const target = [p.target, p.to].find((v): v is string => typeof v === "string" && v !== "");
 	const peer = target?.replace(/^((channel|group|user|telegram|line):)+/i, "").toLowerCase();
 	const body = [p.message, p.text, p.content].find((v): v is string => typeof v === "string");
@@ -472,6 +501,7 @@ export function parseConfig(raw: unknown): Config | string {
 	if (!validPoll(c.perAgent) || !Number.isInteger(c.perAgent ?? 0)) return "perAgent must be a whole number >= 0";
 	if (!validPoll(c.perAgentHuman) || !Number.isInteger(c.perAgentHuman ?? 0)) return "perAgentHuman must be a whole number >= 0";
 	if (c.directoryFile !== undefined && (typeof c.directoryFile !== "string" || !c.directoryFile)) return "directoryFile must be a non-empty path";
+	if (c.directoryOwner !== undefined && (!c.directoryFile || !c.identities.some((i) => i.agent === c.directoryOwner))) return "directoryOwner must be one of identities and needs directoryFile";
 	return c as Config;
 }
 
@@ -502,9 +532,19 @@ export default {
 				}).catch(() => {});
 			api.on("before_tool_call", (event, ctx) => {
 				if (ctx.agentId && agents.has(ctx.agentId)) noteAnswer(event, ctx, answered);
-				const ask = matterAsk(event, ctx, agents);
-				if (ask) post(ctx.agentId!, `/api/matters/${ask.matter}/asks`, { peer: ask.peer, text: ask.text });
 				return withRoute(event, ctx, agents, humanUntil);
+			});
+			// shortcut: in memory, a send seen as dispatch_action and as the message call inside it posts once; a Gateway restart forgets it.
+			const asked = new Map<string, number>();
+			api.on("after_tool_call", (event, ctx) => {
+				const ask = matterAsk(event, ctx, agents);
+				if (!ask) return;
+				const key = `${ask.matter}\n${ask.peer}\n${ask.text}`;
+				const now = Date.now();
+				for (const [k, at] of asked) if (now - at > 60_000) asked.delete(k);
+				if (asked.has(key)) return;
+				asked.set(key, now);
+				post(ctx.agentId!, `/api/matters/${ask.matter}/asks`, { peer: ask.peer, text: ask.text });
 			});
 			api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
 			api.on("message_received", (event, ctx) => {
@@ -529,8 +569,8 @@ export default {
 							token: id.token,
 							origin: ctx.sessionKey,
 							originRun: ctx.runId,
-							agents: new Set(cfg.identities.flatMap((i) => [i.agent, i.agentId ?? i.agent])),
 							directoryFile: cfg.directoryFile,
+							directoryCache: stateDir && join(stateDir, "beakdrop", "directory-good.json"),
 							sessions,
 						});
 						return { content: [{ type: "text" as const, text }] };
@@ -542,22 +582,33 @@ export default {
 		const inFlight = new Set<string>();
 		let handle: WakeHandle | undefined;
 		let refreshTimer: ReturnType<typeof setInterval> | undefined;
+		let stateDir: string | undefined; // set when the service starts; the tools use it for the directory copy
 		api.registerService({
 			id: ID,
 			apiVersion: 2,
 			async start(ctx) {
 				const log = fieldsLogger(ctx.logger ?? api.logger);
+				stateDir = ctx.stateDir;
 				const cfg = parseConfig(api.pluginConfig);
 				if (typeof cfg === "string") {
 					log.error(`not started: ${cfg}`);
 					return;
 				}
+				const owner = cfg.directoryOwner ? cfg.identities.find((i) => i.agent === cfg.directoryOwner) : undefined;
 				const refresh = async () => {
 					for (const i of cfg.identities) {
 						try {
 							const res = await fetch(`${cfg.url.replace(/\/+$/, "")}/api/matters/wheres`, { headers: { Authorization: `Bearer ${i.token}` } });
 							if (res.ok) wheres.set(i.agentId ?? i.agent, new Set(((await res.json()) as { wheres?: string[] }).wheres ?? []));
 						} catch {}
+					}
+					if (owner) {
+						const dir = join(ctx.stateDir, "beakdrop");
+						const env = { url: cfg.url, token: owner.token, directoryFile: cfg.directoryFile, directoryCache: join(dir, "directory-good.json") };
+						await watchDirectory(env, join(dir, "directory-watch.json")).then(
+							(did) => did && log.info(`directory watch: ${did}`),
+							(e) => log.warn(`directory watch failed: ${(e as Error).message}`),
+						);
 					}
 				};
 				void refresh();

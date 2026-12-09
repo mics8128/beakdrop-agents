@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DIRECTORY_MD, FIXTURE_MAILBOXES } from "../../core/src/directory.fixture.ts";
 import type { WakeEvent } from "../../core/src/index.ts";
 import plugin, { type EnqueueApi, VERSION, classFor, inFlightKey, makeTrigger, matterAsk, noteAnswer, parseConfig, prompt, routeSessionKey, rulesFor, saidText, saidWhere, withRoute } from "./index.ts";
 import { RULES } from "./prompts.gen.ts";
@@ -243,6 +244,13 @@ test("config: pollMinutes is a number >= 0, top level or per identity", () => {
 		assert.equal(typeof parseConfig({ ...base, pollMinutes: bad }), "string");
 		assert.equal(typeof parseConfig({ ...base, identities: [{ agent: "ada", token: "t", pollMinutes: bad }] }), "string");
 	}
+});
+
+test("config: directoryOwner is one of identities and needs directoryFile", () => {
+	const base = { url: "https://m.example.com", identities: [{ agent: "ada", token: "t" }], directoryFile: "/x/找誰.md" };
+	assert.equal(typeof parseConfig({ ...base, directoryOwner: "ada" }), "object");
+	assert.equal(typeof parseConfig({ ...base, directoryOwner: "bob" }), "string");
+	assert.equal(typeof parseConfig({ ...base, directoryFile: undefined, directoryOwner: "ada" }), "string");
 });
 
 test("wait: the trigger resolves when the turn settles, retry if it failed, at once on abort", async () => {
@@ -530,12 +538,23 @@ test("in a matter session the msg CLI and MCP send carry the matter; elsewhere n
 	assert.equal(other?.params.matter, undefined);
 });
 
-test("matterAsk: only a message-tool send inside a matter session of a served agent", () => {
+test("matterAsk: only a delivered message send (direct or through dispatch_action) inside a matter session of a served agent", () => {
 	const agents = new Set(["ada"]);
 	const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" }; // OpenClaw keeps session keys lowercase
-	const send = { toolName: "message", params: { action: "send", target: "Line:Group:C9F", message: `${"x".repeat(70)}\nsecond` } };
-	assert.deepEqual(matterAsk(send, ctx, agents), { matter: "T2001", peer: "c9f", text: "x".repeat(60) });
-	assert.equal(matterAsk({ toolName: "message", params: { action: "react", target: "c9f" } }, ctx, agents), undefined);
+	const params = { action: "send", target: "Line:Group:C9F", message: `${"x".repeat(70)}\nsecond` };
+	// The LINE result as the message tool returns it: the receipt is JSON text.
+	const ok = { content: [{ type: "text", text: JSON.stringify({ channel: "line-personal", result: { messageId: "6439", conversationId: "c9f" } }) }] };
+	const send = { toolName: "message", params, result: ok };
+	const want = { matter: "T2001", peer: "c9f", text: "x".repeat(60) };
+	assert.deepEqual(matterAsk(send, ctx, agents), want);
+	assert.deepEqual(matterAsk({ toolName: "dispatch_action", params: { id: "message", args: params }, result: { content: [], details: { result: { details: { ok: true, messageId: "9105" } } } } }, ctx, agents), want);
+	// A send that failed (unknown target) or whose outcome is unreadable is not an ASK.
+	const failed = { content: [{ type: "text", text: JSON.stringify({ status: "error", tool: "message", error: "Unknown target \"conv_6c09\" for LINE Personal." }) }] };
+	assert.equal(matterAsk({ toolName: "dispatch_action", params: { id: "message", args: { ...params, target: "conv_6c09" } }, result: failed, error: "Unknown target" }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "message", params, result: failed }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "message", params }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "message", params: { action: "react", target: "c9f" }, result: ok }, ctx, agents), undefined);
+	assert.equal(matterAsk({ toolName: "dispatch_action", params: { id: "matter_note", args: params }, result: ok }, ctx, agents), undefined);
 	assert.equal(matterAsk(send, { agentId: "ada", sessionKey: "agent:ada:msg:T01abc" }, agents), undefined);
 	assert.equal(matterAsk(send, ctx, new Set(["bob"])), undefined);
 });
@@ -556,8 +575,9 @@ async function fakeServer(wheres: string[] = []) {
 		req.on("data", (c) => (raw += c));
 		req.on("end", () => {
 			seen.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : undefined });
-			res.writeHead(req.url === "/api/matters/wheres" ? 200 : 201, { "Content-Type": "application/json" });
-			res.end(JSON.stringify(req.url === "/api/matters/wheres" ? { wheres } : { text: "SERVER TEXT" }));
+			const json = req.url === "/api/matters/wheres" ? { wheres } : req.url === "/api/directory" ? { entries: FIXTURE_MAILBOXES } : { text: "SERVER TEXT" };
+			res.writeHead(req.url === "/api/matters/wheres" || req.url === "/api/directory" ? 200 : 201, { "Content-Type": "application/json" });
+			res.end(JSON.stringify(json));
 		});
 	});
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -585,25 +605,27 @@ function registered(config: unknown) {
 	return { hooks, tools: (ctx: any) => factory!(ctx), service };
 }
 
-test("matter tools exist only for served agents; a call uses that agent's token and returns the server text with facts, never an error", async () => {
+test("matter tools exist only for served agents; a call uses that agent's token; waits outside the who list are refused", async () => {
 	const srv = await fakeServer();
 	const dir = join(mkdtempSync(join(tmpdir(), "bd-")), "dir.md");
-	writeFileSync(dir, "## 人物\n| 稱呼 | 真名 |\n|---|---|\n| Ann | Ann Lee |\n");
+	writeFileSync(dir, DIRECTORY_MD);
 	const r = registered({ url: srv.url, directoryFile: dir, identities: [{ agent: "ada", token: "tok-ada" }, { agent: "mail-b", agentId: "bob", token: "tok-bob" }] });
 	assert.equal(r.tools({ agentId: "openchat-x" }), null);
 	assert.equal(r.tools({}), null);
 	const tools = r.tools({ agentId: "bob", sessionKey: "agent:bob:line:group:c9f", runId: "run-1" })!;
-	assert.deepEqual(tools.map((t: any) => t.name), ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close"]);
+	assert.deepEqual(tools.map((t: any) => t.name), ["matter_add", "matter_list", "matter_get", "matter_update", "matter_note", "matter_close", "who_directory"]);
 	for (const t of tools) assert.doesNotMatch(t.description + JSON.stringify(t.parameters), /\b(please|must|should|never|don't|do not|remember)\b|請|不要|記得|應該/i);
 	const add = tools.find((t: any) => t.name === "matter_add");
-	const out = await add.execute("c1", { title: "T", due: "2026-12-07 12:00", next: "n", waits: [{ who: "Terry", where: "note:phone" }, { who: "Ann", where: "note:x" }, { who: "ada", where: "note:y" }] });
-	assert.deepEqual(out.content, [{ type: "text", text: "SERVER TEXT\n「Terry」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：Ann" }]);
-	assert.equal(srv.seen[0].auth, "Bearer tok-bob");
-	assert.deepEqual(srv.seen[0].body.origin, "agent:bob:line:group:c9f");
-	assert.equal(srv.seen[0].body.origin_run, "run-1");
+	await assert.rejects(add.execute("c0", { title: "T", due: "2026-12-07 12:00", next: "n", waits: [{ who: "Terry", where: "note:phone" }] }), /「Terry」不在名單/);
+	const out = await add.execute("c1", { title: "T", due: "2026-12-07 12:00", next: "n", waits: [{ who: "Ann", where: "note:x" }, { who: "ada", where: "note:y" }] });
+	assert.deepEqual(out.content, [{ type: "text", text: "SERVER TEXT" }]);
+	const seen = srv.seen.filter((x) => x.url !== "/api/directory");
+	assert.equal(seen[0].auth, "Bearer tok-bob");
+	assert.deepEqual(seen[0].body.origin, "agent:bob:line:group:c9f");
+	assert.equal(seen[0].body.origin_run, "run-1");
 	const get = await tools.find((t: any) => t.name === "matter_get").execute("c2", { id: "t2001" });
 	assert.equal(get.content[0].text, "SERVER TEXT");
-	assert.equal(srv.seen[1].url, "/api/matters/T2001");
+	assert.equal(srv.seen.at(-1)!.url, "/api/matters/T2001");
 	srv.close();
 });
 
@@ -615,8 +637,14 @@ test("asks and said are POSTed only from matter sessions and cached wheres", asy
 		await until(() => srv.seen.some((x) => x.url === "/api/matters/wheres"));
 		await new Promise((x) => setTimeout(x, 50)); // the cache is filled after the response is read
 		const ctx = { agentId: "ada", sessionKey: "agent:ada:matter:t2001" };
-		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi\nthere" } }, ctx);
-		r.hooks.before_tool_call({ toolName: "message", params: { action: "send", target: "user:U1", message: "hi" } }, { agentId: "ada", sessionKey: "agent:ada:main" });
+		const ok = { content: [{ type: "text", text: JSON.stringify({ result: { messageId: "1" } }) }] };
+		const send = { action: "send", target: "user:U1", message: "hi\nthere" };
+		r.hooks.before_tool_call({ toolName: "message", params: send }, ctx);
+		r.hooks.after_tool_call({ toolName: "message", params: { ...send, target: "conv_x" }, error: "Unknown target" }, ctx);
+		// One send seen both as the dispatch_action call and as the message call inside it is one ASK.
+		r.hooks.after_tool_call({ toolName: "message", params: send, result: ok }, ctx);
+		r.hooks.after_tool_call({ toolName: "dispatch_action", params: { id: "message", args: send }, result: ok }, ctx);
+		r.hooks.after_tool_call({ toolName: "message", params: { ...send, message: "hi" }, result: ok }, { agentId: "ada", sessionKey: "agent:ada:main" });
 		r.hooks.message_received({ content: "x".repeat(150), metadata: { senderName: "Ann" } }, { sessionKey: "agent:ada:line:group:c9f" });
 		r.hooks.message_received({ content: "no" }, { sessionKey: "agent:ada:line:group:other" });
 		await until(() => srv.seen.filter((x) => x.method === "POST").length === 2);

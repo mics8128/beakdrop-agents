@@ -105,7 +105,7 @@ points elsewhere.
 | `maxConcurrent` | `2` | Runs at once on this machine |
 | `maxTime` | `1800` | Seconds per run (`omp --max-time`) |
 | `stateFile` | `~/.local/state/beakdrop/omp-beakdrop.json` | Cursor and queue; the policy overlays are written next to it |
-| `directoryFile` | off | Markdown file with a `## 人物` table and `<!-- members:<group id> -->` blocks; waits of matters are checked against it and mismatches are appended to the tool response as facts |
+| `directoryFile` | off | 找誰.md: a `## 人物` table and `<!-- members:<group id> -->` blocks; a matter wait `who` must be a name from it, an internal mailbox, or start with `其他:` (0.7.1; otherwise the call is refused). `who_directory` lists the names or checks the file; a file that passes is copied next to `stateFile` (`directory-good.json`) and used while the file fails |
 | `sessionsDir` | `~/.omp/agent/sessions` | Where omp keeps session files, on macOS and Linux (change it for profiles, `PI_CONFIG_DIR`, or after `omp config init-xdg`) |
 
 ### Matters (0.6.0, protocol 3)
@@ -119,7 +119,7 @@ resumes the origin session when it is an omp session under `roots`, else starts 
 people and agents may use the matter tools; runs for external mail may not. The extension is loaded from
 `dist/extension.js`, so `npm run build` is part of every install from source.
 
-Since 0.7.0 `matter.due` goes through the due agenda ([PROTOCOL.md](../PROTOCOL.md#due-agenda-plugins)): matters due
+Since 0.8.0 `matter.due` goes through the due agenda ([PROTOCOL.md](../PROTOCOL.md#due-agenda-plugins)): matters due
 at about the same time are one run, and the scheduled check also finds matters the server sent no event for. One due
 matter runs as above; two or more are one new run with one line per person they wait on plus every card, without
 `BEAKDROP_MATTER`.
@@ -137,7 +137,7 @@ wake runs.
 ### macOS
 
 ```sh
-omp plugin install omp-beakdrop@0.7.0        # exact version
+omp plugin install omp-beakdrop@0.8.0        # exact version
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600), then:
 bun ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 # without a separate bun, omp's embedded one works:
@@ -162,7 +162,7 @@ curl -fsSL https://omp.sh/install | sh
 # 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
 
 # 3. the plugin and the service
-~/.local/bin/omp plugin install omp-beakdrop@0.7.0
+~/.local/bin/omp plugin install omp-beakdrop@0.8.0
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
 BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 journalctl --user -u dev.beakdrop.omp-beakdrop.service -f

@@ -63,7 +63,7 @@ A plugin may treat a thread attached to exactly one matter, with no route, as be
 
 ### Due agenda (plugins)
 
-Plugins (openclaw-beakdrop 0.11.0, omp-beakdrop 0.7.0) do not start one turn per `matter.due`. Matters that fall
+Plugins (openclaw-beakdrop 0.12.0, omp-beakdrop 0.8.0) do not start one turn per `matter.due`. Matters that fall
 due at about the same time are one turn, and the matter list, not the events, decides what is due:
 
 - A `matter.due` event starts the identity's due agenda after a gather window (2 minutes), and no sooner than
@@ -192,7 +192,7 @@ A stream that lasted at least 30 seconds resets the backoff and reconnects at on
 - **2** (esapp-msg 8a0251e and later, openclaw-beakdrop 0.9.0): adds the `thread.sla_*` types. A protocol 1 client
   keeps working unchanged and simply gets none of them, so no client is forced to upgrade.
 - **3** (openclaw-beakdrop 0.10.0, omp-beakdrop 0.6.0): adds the `matter.*` types and the `matters` field. A protocol 2
-  client keeps working and gets none of them. openclaw-beakdrop 0.11.0 and omp-beakdrop 0.7.0 speak 3 unchanged and
+  client keeps working and gets none of them. openclaw-beakdrop 0.12.0 and omp-beakdrop 0.8.0 speak 3 unchanged and
   add the due agenda (client side only).
 - One plugin release speaks exactly one protocol version.
 - **No version change:** adding fields to the event body. Clients ignore unknown fields.

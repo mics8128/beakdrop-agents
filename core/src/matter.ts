@@ -1,6 +1,7 @@
-// Matter (事) tools shared by the plugins: the six tool definitions, the REST calls and the facts appended to a
-// response. The server's `text` is returned as is; this module only adds facts and never blocks a call.
-import { existsSync, readFileSync } from "node:fs";
+// Matter (事) tools shared by the plugins: the tool definitions, the REST calls and the facts appended to a
+// response. The server's `text` is returned as is; this module adds facts and refuses only waits on names outside
+// the who list (找誰.md people and internal mailboxes).
+import { type Directory, type Loaded, loadDirectory, namesLine, runWhoTool, sourceLine, unknownWaiters } from "./directory.ts";
 
 export const MATTER_ID = /^T[0-9]{1,9}$/;
 
@@ -11,10 +12,10 @@ export interface MatterEnv {
 	/** Conversation the call comes from (recorded as the matter's origin), and the run id. */
 	origin?: string;
 	originRun?: string;
-	/** Mailbox identity names on this machine: known waiters besides the people table. */
-	agents?: ReadonlySet<string>;
-	/** People and group directory (markdown, see parseDirectory); unset: no directory facts. */
+	/** People and group directory (找誰.md, see parseDirectory); unset: waits are not checked. */
 	directoryFile?: string;
+	/** The last copy of directoryFile that passed its check; unset: no copy. */
+	directoryCache?: string;
 	/** Session keys the caller's department has; unset: no session facts. */
 	sessions?: ReadonlySet<string>;
 }
@@ -34,7 +35,7 @@ const wait = {
 	additionalProperties: false,
 	required: ["who", "where"],
 	properties: {
-		who: s("Who the matter waits on: a name, a mailbox identity, or 外部:<name>"),
+		who: s("Who the matter waits on: a name in who_directory list, an internal mailbox, or 其他:<name> (not checked)"),
 		where: s("Where: session:<key>, msg:<thread id>, voice:<device>, email:<address>, note:<text>, or any non-empty string"),
 		verify: s("How the answer is verified (optional)"),
 	},
@@ -129,66 +130,37 @@ export const MATTER_TOOLS: MatterTool[] = [
 		description: "Closes a matter as done or cancelled; only the owner or requester may. A matter with an origin reports back to its creator.",
 		parameters: obj({ id, result: { ...s("done or cancelled"), enum: ["done", "cancelled"] }, evidence: s("Evidence for done, or the reason for cancelled") }, ["id", "result", "evidence"]),
 	},
+	{
+		name: "who_directory",
+		description: "The who list (找誰.md people, LINE group members, internal mailboxes) that matter waits are checked against, or the check of the current 找誰.md file.",
+		parameters: obj(
+			{
+				action: { ...s("list: the who list; check: problems of the current 找誰.md file"), enum: ["list", "check"] },
+				name: s("With list: only this name (person, real name or mailbox)"),
+			},
+			["action"],
+		),
+	},
 ];
 
 /** One-line description of the tools for a plugin's prompt guidance. */
-export const MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close.";
-
-// ---- people and groups directory ----
-
-export interface Directory {
-	/** Name → real name, from the people table. */
-	people: Map<string, string>;
-	/** Group id → heading and member names, from the members blocks. */
-	groups: Map<string, { name: string; members: string[] }>;
-}
-
-/** Markdown with a "## 人物" table (name | real name) and `<!-- members:<group id> -->` blocks of "- name" lines. */
-export function parseDirectory(text: string): Directory {
-	const people = new Map<string, string>();
-	const groups = new Map<string, { name: string; members: string[] }>();
-	let section = "";
-	let heading = "";
-	let block: { name: string; members: string[] } | undefined;
-	for (const l of text.split("\n")) {
-		if (l.startsWith("## ")) section = l.slice(3).trim();
-		else if (l.startsWith("### ")) heading = l.slice(4).trim();
-		const open = /^<!-- members:(\w+) -->/.exec(l);
-		if (open) groups.set(open[1], (block = { name: heading, members: [] }));
-		else if (l.startsWith("<!-- /members:")) block = undefined;
-		else if (block && l.startsWith("- ")) block.members.push(l.slice(2).split("（")[0].trim());
-		else if (section === "人物" && l.startsWith("|")) {
-			const [who, real] = l.split("|").slice(1).map((c) => c.trim());
-			if (who && who !== "稱呼" && !/^:?-+:?$/.test(who)) people.set(who, real ?? "");
-		}
-	}
-	return { people, groups };
-}
+export const MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close; who_directory lists the names a wait may use.";
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 
-/** Facts about the waits of a call: names and places that do not match the directory or the department's sessions. */
-export function waitFacts(waits: unknown, env: MatterEnv): string[] {
+/** Facts about the waits of a call: people outside the group of a session place, and places outside the department's sessions. */
+export function waitFacts(waits: unknown, env: MatterEnv, dir?: Directory): string[] {
 	if (!Array.isArray(waits)) return [];
-	let dir: Directory | undefined;
 	const out: string[] = [];
-	if (env.directoryFile) {
-		if (existsSync(env.directoryFile)) dir = parseDirectory(readFileSync(env.directoryFile, "utf8"));
-		else out.push(`找誰.md 讀不到（${env.directoryFile}），人物表與群成員沒有核對`);
-	}
 	for (const w of waits) {
 		const who = str((w as Record<string, unknown>)?.who);
 		const where = str((w as Record<string, unknown>)?.where);
-		let name: string | undefined;
-		if (dir && who && !who.startsWith("外部")) {
-			name = [...dir.people.keys()].find((k) => k.toLowerCase() === who.toLowerCase());
-			if (!name && !env.agents?.has(who)) out.push(`「${who}」不在找誰.md 人物表，也不是本機的信箱名稱；人物表：${[...dir.people.keys()].join("、")}`);
-		}
 		const key = where.startsWith("session:") ? where.slice(8) : undefined;
 		if (key && env.sessions && !env.sessions.has(key)) out.push(`${where} 不在本部門的對話清單`);
+		const name = dir && who ? [...dir.people.keys()].find((k) => k.toLowerCase() === who.toLowerCase()) : undefined;
 		const gid = name && key ? /:group:([0-9a-z]+)$/i.exec(key)?.[1] : undefined;
 		const g = gid ? dir!.groups.get(gid) : undefined;
-		const real = name ? dir!.people.get(name) : undefined;
+		const real = name ? dir!.people.get(name)!.real.split("（")[0].trim() : undefined;
 		const has = (m: string[]) => m.includes(name!) || (!!real && m.includes(real));
 		if (g && !has(g.members)) {
 			const at = [...dir!.groups.values()].filter((x) => has(x.members)).map((x) => x.name);
@@ -196,6 +168,16 @@ export function waitFacts(waits: unknown, env: MatterEnv): string[] {
 		}
 	}
 	return out;
+}
+
+/** Loads the who list for a call with waits; throws when a wait names someone outside it. Returns the facts to append. */
+async function checkWaits(waits: unknown, env: MatterEnv): Promise<{ facts: string[]; dir?: Directory }> {
+	if (!Array.isArray(waits) || !env.directoryFile) return { facts: [] };
+	const l: Loaded = await loadDirectory(env);
+	const unknown = unknownWaiters(waits, l);
+	if (unknown === undefined) return { facts: [`名單無法取得，等待沒有核對（${sourceLine(l)}）`], dir: l.dir };
+	if (unknown.length > 0) throw new Error(`等待的人${unknown.map((u) => `「${u}」`).join("、")}不在名單。${namesLine(l)}；其他: 開頭不核對名單`);
+	return { facts: l.source === "cache" ? [sourceLine(l)] : [], dir: l.dir };
 }
 
 // ---- REST ----
@@ -223,15 +205,17 @@ async function call(env: MatterEnv, method: string, path: string, body?: unknown
 	return text;
 }
 
-/** Runs a matter tool; returns the server's text with any facts appended. Throws only for what the server refuses. */
+/** Runs a matter tool; returns the server's text with any facts appended. Throws for what the server refuses and for waits outside the who list. */
 export async function runMatterTool(name: string, p: Record<string, unknown>, env: MatterEnv): Promise<string> {
 	let text: string;
 	let facts: string[] = [];
 	switch (name) {
-		case "matter_add":
+		case "matter_add": {
+			const c = await checkWaits(p.waits, env);
 			text = await call(env, "POST", "/api/matters", { ...pick(p, ADD), ...(env.origin ? { origin: env.origin } : {}), ...(env.originRun ? { origin_run: env.originRun } : {}) });
-			facts = waitFacts(p.waits, env);
+			facts = [...c.facts, ...waitFacts(p.waits, env, c.dir)];
 			break;
+		}
 		case "matter_list": {
 			const q = new URLSearchParams(Object.entries(pick(p, LIST)).map(([k, v]) => [k, String(v)]));
 			if (p.overdue === true) q.set("overdue", "1");
@@ -241,16 +225,20 @@ export async function runMatterTool(name: string, p: Record<string, unknown>, en
 		case "matter_get":
 			text = await call(env, "GET", `/api/matters/${matterId(p.id)}`);
 			break;
-		case "matter_update":
+		case "matter_update": {
+			const c = await checkWaits(p.waits, env);
 			text = await call(env, "PATCH", `/api/matters/${matterId(p.id)}`, pick(p, UPDATE));
-			facts = waitFacts(p.waits, env);
+			facts = [...c.facts, ...waitFacts(p.waits, env, c.dir)];
 			break;
+		}
 		case "matter_note":
 			text = await call(env, "POST", `/api/matters/${matterId(p.id)}/notes`, { text: p.text });
 			break;
 		case "matter_close":
 			text = await call(env, "POST", `/api/matters/${matterId(p.id)}/close`, { result: p.result, evidence: p.evidence });
 			break;
+		case "who_directory":
+			return runWhoTool(p, env);
 		default:
 			throw new Error(`unknown matter tool ${name}`);
 	}
