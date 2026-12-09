@@ -1,6 +1,6 @@
 用途：僅供人類複查，非 agent 使用
-同步自：wake.md 的 Last updated 日期 2026-12-06
-翻譯日期：2026-12-06
+同步自：wake.md 的 Last updated 日期 2026-12-07
+翻譯日期：2026-12-07
 
 ## template
 [Mailbox] 信串 {thread_id} 有{what}（seq {seq}{external}）。
@@ -36,6 +36,16 @@
 
 ## matter_due
 [Matter] {matter_id}（「{subject}」）到期了。
+
+## matter_due_batch
+[Matter] 你有 {count} 件事到期了：{matters}。一個回合處理全部；下面是它們的卡片。
+這一回合把每一件都處理掉。好幾件都在等同一個人時，只發一則訊息，一次問完。
+
+## matter_due_group
+等 {who}：{matters}
+
+## matter_due_nobody
+沒有在等人：{matters}
 
 ## matter_delivered
 [Matter] {matter_id}（「{subject}」）被負責人標為已交付。

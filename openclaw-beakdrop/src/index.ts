@@ -12,12 +12,13 @@
 // MCP send carry the matter, a message-tool send records an ASK, and a person's message is recorded as said.
 import { join } from "node:path";
 import { type Logger, type TriggerResult, type WakeEvent, type WakeHandle, isReport, startWake } from "../../core/src/index.ts";
+import { duePrompt } from "../../core/src/due.ts";
 import { watchDirectory } from "../../core/src/directory.ts";
 import { MATTER_GUIDANCE, MATTER_ID, MATTER_TOOLS, matterCard, runMatterTool } from "../../core/src/matter.ts";
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.11.1";
+export const VERSION = "0.12.0";
 const ID = "openclaw-beakdrop";
 
 /** Where OpenClaw sends a session event's reply (a channel route target). */
@@ -74,6 +75,9 @@ export interface ToolCtx {
 }
 export interface MessageEvent {
 	content?: string;
+	/** Sender as the channel names it; `metadata.senderName` is the display name when the channel has one. */
+	from?: string;
+	metadata?: { senderName?: unknown };
 }
 interface PluginApi extends EnqueueApi {
 	runtime: EnqueueApi["runtime"] & { agent?: { session?: SessionEntries } };
@@ -217,18 +221,28 @@ export function makeTrigger(api: EnqueueApi, log: Logger, agentIdOf: (agent: str
 			return "ok";
 		}
 		const matter = isMatterEvent(ev);
+		// matter.due for several matters (core's due agenda): one turn in a new matter:due-<ms> session of its own.
+		const batch = ev.type === "matter.due" && Array.isArray(ev.due_matters) && ev.due_matters.length > 1 ? ev.due_matters : undefined;
 		// The thread, or for matter.* the matter, names the event in logs and in-flight keys.
-		const subject = matter ? (ev.matter_id ?? "") : ev.thread_id;
+		const subject = batch ? `due-${Date.now()}` : matter ? (ev.matter_id ?? "") : ev.thread_id;
+		const head = batch ? duePrompt(batch, WAKE) : undefined;
 		// Session keys are built only from a plain id or a validated route; anything else never reaches OpenClaw.
-		if (matter ? !MATTER_ID.test(subject) : !THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) {
+		if (batch ? !head : matter ? !MATTER_ID.test(subject) : !THREAD_ID.test(ev.thread_id) || !Number.isSafeInteger(ev.seq)) {
 			log.error("dropping event with unexpected thread id, matter id or seq", { agent: ev.agent, event: ev.id });
 			return "ok";
 		}
 		if (ev.type === "matter.done" && !isReport(ev)) return "ok";
 		const agentId = agentIdOf(ev.agent);
-		// matter.*: a fixed line plus the matter's card (the line alone when the card cannot be read).
-		const card = matter ? await cardOf(ev.agent, subject) : undefined;
-		const text = prompt(ev) + (card ? `\n${card}` : "");
+		// matter.*: a fixed line plus the matter's card (the line alone when the card cannot be read); a due agenda:
+		// its lines plus every card.
+		let text: string;
+		if (batch) {
+			const cards = await Promise.all(batch.map((m) => cardOf(ev.agent, m.id)));
+			text = [head, ...batch.map((m, i) => cards[i] ?? m.id)].join("\n\n");
+		} else {
+			const card = matter ? await cardOf(ev.agent, subject) : undefined;
+			text = prompt(ev) + (card ? `\n${card}` : "");
+		}
 		const enqueue = async (sessionKey: string, routed: boolean, delivery?: DeliveryContext, body = text): Promise<TriggerResult | "missing"> => {
 			if (ev.human === true) humanUntil.set(sessionKey, Date.now() + HUMAN_MS);
 			try {
@@ -446,6 +460,16 @@ export function saidWhere(ctx: ToolCtx, wheres: ReadonlyMap<string, ReadonlySet<
 	return agentId && wheres.get(agentId)?.has(where) ? { agentId, where } : undefined;
 }
 
+/**
+ * The said text: "<sender>: <message>", 100 characters. The server records a said for every wait at that place,
+ * whoever wrote, so in a group the sender's name is the only way to tell whose answer it is.
+ */
+export function saidText(event: MessageEvent): string {
+	const name = [event.metadata?.senderName, event.from].find((v): v is string => typeof v === "string" && v.trim() !== "");
+	const who = clean(name, 40);
+	return (who ? `${who}: ${event.content ?? ""}` : (event.content ?? "")).slice(0, 100);
+}
+
 /** Session keys of an agent's conversations with a channel behind them (not main, threads, subagents or cron runs); undefined when OpenClaw cannot list them. */
 async function sessionsOf(api: PluginApi, agentId: string): Promise<Set<string> | undefined> {
 	try {
@@ -525,7 +549,7 @@ export default {
 			api.on("before_prompt_build", (_event, ctx) => rulesFor(ctx, agents));
 			api.on("message_received", (event, ctx) => {
 				const hit = saidWhere(ctx, wheres);
-				if (hit && typeof event.content === "string") post(hit.agentId, "/api/matters/said", { where: hit.where, text: event.content.slice(0, 100) });
+				if (hit && typeof event.content === "string") post(hit.agentId, "/api/matters/said", { where: hit.where, text: saidText(event) });
 			});
 		}
 		api.registerTool(

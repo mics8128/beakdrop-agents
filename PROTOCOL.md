@@ -61,6 +61,23 @@ conversation) and `result` (`done` or `cancelled`). Matter events coalesce per m
 thread's `thread.done` report copy is not sent when the thread is attached to a matter: `matter.done` reports instead.
 A plugin may treat a thread attached to exactly one matter, with no route, as belonging to that matter's conversation.
 
+### Due agenda (plugins)
+
+Plugins (openclaw-beakdrop 0.12.0, omp-beakdrop 0.8.0) do not start one turn per `matter.due`. Matters that fall
+due at about the same time are one turn, and the matter list, not the events, decides what is due:
+
+- A `matter.due` event starts the identity's due agenda after a gather window (2 minutes), and no sooner than
+  10 minutes after the previous due turn started. Further `matter.due` events join the waiting agenda.
+- The agenda reads `GET /api/matters?scope=all&owner=<agent>&overdue=1` (not `delivered`) and
+  `GET /api/matters?scope=all&requester=<agent>&state=delivered&overdue=1`. A matter is due when no finished due turn
+  covered its current `due` value and it was not changed (`updated_at`) at or after that due time.
+- At most 12 matters per turn, grouped by whom they wait on (the first wait's `who`), the group with the oldest due
+  first; the rest get the next turn right after. One matter is woken as before (`matter_id`, `subject`, session or
+  run of its own); two or more are one turn with the `matter_due_batch` lines of [`prompts/wake.md`](prompts/wake.md)
+  and every card.
+- Every scheduled check (`pollMinutes`) also reads the list, so a matter the server sent no event for (its daily
+  matter wake limit) is still handled within one check. The covered due values live in the state file (`due`).
+
 Events never carry bodies, attachments or sender addresses, and only SLA events and a human thread's `thread.done` carry the subject. A woken agent
 reads the thread with its own mailbox (MCP) credentials.
 
@@ -175,7 +192,8 @@ A stream that lasted at least 30 seconds resets the backoff and reconnects at on
 - **2** (esapp-msg 8a0251e and later, openclaw-beakdrop 0.9.0): adds the `thread.sla_*` types. A protocol 1 client
   keeps working unchanged and simply gets none of them, so no client is forced to upgrade.
 - **3** (openclaw-beakdrop 0.10.0, omp-beakdrop 0.6.0): adds the `matter.*` types and the `matters` field. A protocol 2
-  client keeps working and gets none of them.
+  client keeps working and gets none of them. openclaw-beakdrop 0.12.0 and omp-beakdrop 0.8.0 speak 3 unchanged and
+  add the due agenda (client side only).
 - One plugin release speaks exactly one protocol version.
 - **No version change:** adding fields to the event body. Clients ignore unknown fields.
 - **Version change:** adding an event type, changing a field's meaning, removing a field, changing replay or

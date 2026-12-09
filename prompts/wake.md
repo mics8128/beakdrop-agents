@@ -1,4 +1,4 @@
-Last updated: 2026-12-06
+Last updated: 2026-12-07
 
 ## template
 [Mailbox] Thread {thread_id} has {what} (seq {seq}{external}).
@@ -34,6 +34,16 @@ not known; say so plainly and use the conversation the person last wrote in
 
 ## matter_due
 [Matter] {matter_id} ("{subject}") reached its due time.
+
+## matter_due_batch
+[Matter] {count} of your matters reached their due time: {matters}. One turn covers them all; their cards follow.
+Handle each one in this turn. A person several of them wait on gets one message that asks everything at once.
+
+## matter_due_group
+Waiting on {who}: {matters}
+
+## matter_due_nobody
+Waiting on nobody: {matters}
 
 ## matter_delivered
 [Matter] {matter_id} ("{subject}") was marked delivered by its owner.

@@ -625,6 +625,24 @@ describe("matters", () => {
 			server.stop(true);
 		}
 	});
+	test("a due agenda of several matters is one new run with the group lines and every card, without BEAKDROP_MATTER", async () => {
+		const server = Bun.serve({ port: 0, fetch: req => Response.json({ text: `CARD ${new URL(req.url).pathname.split("/").pop()}` }) });
+		const out = join(dir, "due-out.txt");
+		const fake = join(dir, "fake-due-omp");
+		writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "\${BEAKDROP_MATTER-unset}" "$@" > ${out}\n`, { mode: 0o755 });
+		try {
+			mkdirSync(join(work, "repo"), { recursive: true });
+			const trigger = makeTrigger(cfg({ omp: fake, url: `http://127.0.0.1:${server.port}` }), silent);
+			const due_matters = [{ id: "T1", title: "a", due: 1, who: "Ann" }, { id: "T2", title: "b", due: 2, who: "" }];
+			expect(await trigger(mev({ matter_id: undefined, subject: undefined, due_matters }), new AbortController().signal)).toBe("ok");
+			const text = readFileSync(out, "utf8");
+			expect(text.split("\n")[0]).toBe("unset");
+			expect(text).toContain("[Matter] 2 of your matters reached their due time: T1, T2.");
+			expect(text).toContain("Waiting on Ann: T1\nWaiting on nobody: T2\n\nCARD T1\n\nCARD T2");
+		} finally {
+			server.stop(true);
+		}
+	});
 	test("the matter tools are registered and call the server as the identity of the session's directory", async () => {
 		const tools: any[] = [];
 		install({ on() {}, sendUserMessage() {}, registerTool: (t: unknown) => void tools.push(t) } as unknown as Pi, join(dir, "socks-m"), join(dir, "cards-m"));

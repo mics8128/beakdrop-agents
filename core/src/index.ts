@@ -5,6 +5,9 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+import { DUE_TIMES, type DueMatter, overdue, pickDue, pruneHandled } from "./due.ts";
+
+export { DUE_TIMES, type DueMatter } from "./due.ts";
 
 /** Wake protocol version this core speaks (sent as X-Wake-Protocol). */
 export const PROTOCOL_VERSION = 3;
@@ -23,8 +26,8 @@ export type WakeEventType =
 
 const isSla = (t: WakeEventType) => t.startsWith("thread.sla_");
 const isMatter = (t: WakeEventType) => t.startsWith("matter.");
-/** What queued events coalesce on: the matter for matter.* events, else the thread. */
-const keyOf = (ev: WakeEvent) => ev.matter_id || ev.thread_id;
+/** What queued events coalesce on: one due agenda per identity, the matter for other matter.* events, else the thread. */
+const keyOf = (ev: WakeEvent) => (ev.due_batch ? "\0due" : ev.matter_id || ev.thread_id);
 /** A human-request thread's thread.done, or a matter.done, for the agent that dispatched it: a turn to answer the person (PROTOCOL.md). */
 export const isReport = (ev: WakeEvent) =>
 	(ev.type === "matter.done" || (ev.type === "thread.done" && ev.human === true)) && typeof ev.origin === "string" && ev.origin !== "";
@@ -53,6 +56,13 @@ export interface WakeEvent {
 	result?: string;
 	/** message.created / thread.assigned: open matters the thread is attached to. */
 	matters?: string[];
+	/** Queued due agenda (core only): matter.due events wait here until core picks what is due. Never reaches trigger. */
+	due_batch?: boolean;
+	/**
+	 * matter.due handed to trigger for two or more matters (core only; one matter comes as `matter_id` and `subject`).
+	 * Grouped by `who`, oldest due first. The plugin runs one turn for all of them.
+	 */
+	due_matters?: DueMatter[];
 }
 
 /** Shared part of every plugin's configuration. Plugins add their own fields next to these. */
@@ -106,6 +116,8 @@ export interface WakeOptions extends CoreConfig {
 	queueTimes?: Partial<typeof QUEUE_TIMES>;
 	/** Per identity: at most `max` trigger starts per `windowMs`. Default 20 per 10 minutes. */
 	rate?: { max: number; windowMs: number };
+	/** Overrides of DUE_TIMES (tests shorten them). */
+	dueTimes?: Partial<typeof DUE_TIMES>;
 	/** Default: console. */
 	log?: Logger;
 	/**
@@ -141,6 +153,10 @@ export interface IdentityState {
 	handled?: Record<string, number>;
 	/** perAgent: threads whose turn and recheck both ended with no reply, done or assignment change. */
 	unanswered?: Record<string, { seq: number; at: number }>;
+	/** Per matter, the due value (unix seconds) a finished due turn covered; it is not woken for that value again. */
+	due?: Record<string, number>;
+	/** Epoch ms the last due turn started (DUE_TIMES.gapMs counts from it). */
+	dueAt?: number;
 }
 
 export interface QueueItem {
@@ -235,6 +251,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 	const humanPool = perAgent > 0 ? (o.perAgentHuman ?? 0) : 0;
 	const isHuman = (ev: WakeEvent) => humanPool > 0 && ev.human === true;
 	const times = { ...QUEUE_TIMES, ...o.queueTimes };
+	const dueTimes = { ...DUE_TIMES, ...o.dueTimes };
 	const tokens = new Map(o.identities.map((i) => [i.agent, i.token]));
 
 	const state = loadState(o.stateFile, log);
@@ -243,6 +260,8 @@ export function startWake(options: WakeOptions): WakeHandle {
 	// Gateway resumes a turn it accepted and the next scheduled check wakes for mail that is still unhandled.
 	for (const [agent, ids] of Object.entries(state.identities)) {
 		ids.queue = ids.queue.filter((it) => {
+			// A matter.due queued one by one (before due agendas): the first scheduled check picks the matter up.
+			if (it.event.type === "matter.due" && !it.event.due_batch) return false;
 			if (!it.running) return true;
 			it.running = false;
 			delete it.startedAt;
@@ -278,6 +297,9 @@ export function startWake(options: WakeOptions): WakeHandle {
 			ids.queue = ids.queue.filter((it) => it.running || it.event.thread_id !== ev.thread_id);
 			if (ids.unanswered) delete ids.unanswered[ev.thread_id];
 			if (isReport(ev)) ids.queue.push({ event: ev, attempts: 0, nextAt: Date.now() });
+		} else if (ev.type === "matter.due") {
+			enqueueDue(agent, ev.id, Date.now() + dueTimes.gatherMs);
+			return;
 		} else if (ev.type === "matter.done" && !isReport(ev)) {
 			// No origin: nobody to report to.
 		} else if (ev.type === "message.created" || ev.type === "thread.assigned" || isSla(ev.type) || isMatter(ev.type)) {
@@ -293,6 +315,61 @@ export function startWake(options: WakeOptions): WakeHandle {
 		}
 		save();
 		pump();
+	}
+
+	/**
+	 * The identity's due agenda: one waiting item, started no earlier than `at` and DUE_TIMES.gapMs after the last
+	 * due turn started. A due turn already running gets one waiting item after it.
+	 */
+	function enqueueDue(agent: string, id: number, at: number) {
+		const ids = state.identities[agent];
+		const nextAt = Math.max(at, (ids.dueAt ?? 0) + dueTimes.gapMs);
+		const waiting = ids.queue.find((it) => !it.running && it.event.due_batch);
+		if (waiting) waiting.nextAt = Math.min(waiting.nextAt, nextAt);
+		else ids.queue.push({ event: { id, type: "matter.due", agent, thread_id: "", seq: 0, external: false, due_batch: true }, attempts: 0, nextAt });
+		save();
+		pump();
+	}
+
+	/** Scheduled check of the matter list: anything due that no turn covered starts the due agenda. */
+	async function pollDue(agent: string, token: string) {
+		const ids = state.identities[agent];
+		if (ids.queue.some((it) => it.event.due_batch)) return;
+		try {
+			const all = await overdue(base, token, agent, o.client, connAbort.signal);
+			dueFailing.delete(agent);
+			pruneHandled((ids.due ??= {}), all);
+			if (pickDue(all, ids.due, 1).take.length) enqueueDue(agent, 0, Date.now());
+			else save();
+		} catch (e) {
+			if (connAbort.signal.aborted || dueFailing.has(agent)) return;
+			dueFailing.add(agent);
+			log.warn("matter due check failed", { agent, error: String(e) });
+		}
+	}
+	const dueFailing = new Set<string>();
+
+	/**
+	 * Runs the due agenda: what is due now, at most DUE_TIMES.max matters, as one matter.due (one matter: matter_id
+	 * and subject; more: due_matters). "ok" also when nothing is due any more.
+	 */
+	async function runDue(agent: string, ids: IdentityState, it: QueueItem): Promise<TriggerResult> {
+		const all = await overdue(base, tokens.get(agent)!, agent, o.client, runAbort.signal);
+		const handled = (ids.due ??= {});
+		pruneHandled(handled, all);
+		const { take, more } = pickDue(all, handled, dueTimes.max);
+		if (!take.length) return "ok";
+		ids.dueAt = Date.now();
+		const one = take.length === 1 ? take[0] : undefined;
+		const ev: WakeEvent = { id: it.event.id, type: "matter.due", agent, thread_id: "", seq: 0, external: false, ...(one ? { matter_id: one.id, subject: one.title } : { due_matters: take }) };
+		log.info("due agenda", { agent, matters: take.map((m) => m.id), more });
+		const result = await o.trigger(ev, runAbort.signal);
+		if (result === "ok") {
+			for (const m of take) handled[m.id] = m.due;
+			// The rest right after this turn, not after the gap.
+			if (more) ids.queue.push({ event: { ...it.event, id: 0 }, attempts: 0, nextAt: Date.now() });
+		}
+		return result;
 	}
 
 	type ListedThread = { id: string; last_seq: number; unread: number; external: boolean; route?: string; my_state?: string; human?: boolean };
@@ -392,7 +469,10 @@ export function startWake(options: WakeOptions): WakeHandle {
 		while (!connAbort.signal.aborted) {
 			await sleep(jitter(wait), connAbort.signal);
 			if (connAbort.signal.aborted || draining) return;
-			if (!noWake.has(agent)) await poll(agent, token);
+			if (!noWake.has(agent)) {
+				await poll(agent, token);
+				await pollDue(agent, token);
+			}
 			wait = minutes * 60_000;
 		}
 	}
@@ -436,7 +516,7 @@ export function startWake(options: WakeOptions): WakeHandle {
 			let result: TriggerResult = "ok";
 			if (!settledAlready && !runAbort.signal.aborted) {
 				try {
-					result = await o.trigger(ev, runAbort.signal);
+					result = ev.due_batch ? await runDue(agent, ids, it) : await o.trigger(ev, runAbort.signal);
 				} catch (e) {
 					log.warn("trigger failed", { agent, event: ev.id, error: String(e) });
 					result = "retry";

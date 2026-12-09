@@ -119,6 +119,11 @@ resumes the origin session when it is an omp session under `roots`, else starts 
 people and agents may use the matter tools; runs for external mail may not. The extension is loaded from
 `dist/extension.js`, so `npm run build` is part of every install from source.
 
+Since 0.8.0 `matter.due` goes through the due agenda ([PROTOCOL.md](../PROTOCOL.md#due-agenda-plugins)): matters due
+at about the same time are one run, and the scheduled check also finds matters the server sent no event for. One due
+matter runs as above; two or more are one new run with one line per person they wait on plus every card, without
+`BEAKDROP_MATTER`.
+
 Runs use your omp default model (only the dispatcher takes `dispatch.model`). An identity that is a person, not an agent, is
 refused by the wake endpoint (403): the service logs it once, stops retrying and checking for it, and keeps serving
 the others. The extension (route and rules) works without the service, installed or running.
@@ -132,7 +137,7 @@ wake runs.
 ### macOS
 
 ```sh
-omp plugin install omp-beakdrop@0.7.1        # exact version
+omp plugin install omp-beakdrop@0.8.0        # exact version
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600), then:
 bun ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 # without a separate bun, omp's embedded one works:
@@ -157,7 +162,7 @@ curl -fsSL https://omp.sh/install | sh
 # 2. the mailbox MCP server in ~/.omp/agent/mcp.json (name "msg" unless you set mcpServer)
 
 # 3. the plugin and the service
-~/.local/bin/omp plugin install omp-beakdrop@0.7.1
+~/.local/bin/omp plugin install omp-beakdrop@0.8.0
 # write ~/.config/beakdrop/omp-beakdrop.json (chmod 600; "omp": "/home/<user>/.local/bin/omp"), then:
 BUN_BE_BUN=1 ~/.local/bin/omp ~/.omp/plugins/node_modules/omp-beakdrop/dist/wake.js install-agent
 journalctl --user -u dev.beakdrop.omp-beakdrop.service -f
