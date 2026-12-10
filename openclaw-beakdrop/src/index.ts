@@ -17,7 +17,7 @@ import { MATTER_GUIDANCE, MATTER_ID, MATTER_TOOLS, matterCard, runMatterTool } f
 import { RULES, WAKE } from "./prompts.gen.ts";
 
 /** Kept equal to package.json "version" (checked by the tests); sent as X-Wake-Client. */
-export const VERSION = "0.11.1";
+export const VERSION = "0.11.2";
 const ID = "openclaw-beakdrop";
 
 /** Where OpenClaw sends a session event's reply (a channel route target). */

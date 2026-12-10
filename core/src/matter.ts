@@ -122,12 +122,12 @@ export const MATTER_TOOLS: MatterTool[] = [
 	},
 	{
 		name: "matter_note",
-		description: "Adds a log entry to a matter; anyone may. A note from outside the owner's department notifies the owner.",
+		description: "Adds a log entry to a matter. Arguments: id, text (both required, nothing else). Anyone may; a note from outside the owner's department notifies the owner.",
 		parameters: obj({ id, text: s("Log entry") }, ["id", "text"]),
 	},
 	{
 		name: "matter_close",
-		description: "Closes a matter as done or cancelled; only the owner or requester may. A matter with an origin reports back to its creator.",
+		description: "Closes a matter. Arguments: id, result (done or cancelled), evidence (all three required). Only the owner or requester may; a matter with an origin reports back to its creator.",
 		parameters: obj({ id, result: { ...s("done or cancelled"), enum: ["done", "cancelled"] }, evidence: s("Evidence for done, or the reason for cancelled") }, ["id", "result", "evidence"]),
 	},
 	{
@@ -144,7 +144,7 @@ export const MATTER_TOOLS: MatterTool[] = [
 ];
 
 /** One-line description of the tools for a plugin's prompt guidance. */
-export const MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close; who_directory lists the names a wait may use.";
+export const MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add(title, due, next, …), matter_list, matter_get(id), matter_update(id, …), matter_note(id, text), matter_close(id, result: done|cancelled, evidence); who_directory lists the names a wait may use.";
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 

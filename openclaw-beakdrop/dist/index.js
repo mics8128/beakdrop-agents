@@ -939,12 +939,12 @@ var MATTER_TOOLS = [
   },
   {
     name: "matter_note",
-    description: "Adds a log entry to a matter; anyone may. A note from outside the owner's department notifies the owner.",
+    description: "Adds a log entry to a matter. Arguments: id, text (both required, nothing else). Anyone may; a note from outside the owner's department notifies the owner.",
     parameters: obj({ id, text: s("Log entry") }, ["id", "text"])
   },
   {
     name: "matter_close",
-    description: "Closes a matter as done or cancelled; only the owner or requester may. A matter with an origin reports back to its creator.",
+    description: "Closes a matter. Arguments: id, result (done or cancelled), evidence (all three required). Only the owner or requester may; a matter with an origin reports back to its creator.",
     parameters: obj({ id, result: { ...s("done or cancelled"), enum: ["done", "cancelled"] }, evidence: s("Evidence for done, or the reason for cancelled") }, ["id", "result", "evidence"])
   },
   {
@@ -956,7 +956,7 @@ var MATTER_TOOLS = [
     }, ["action"])
   }
 ];
-var MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add, matter_list, matter_get, matter_update, matter_note, matter_close; who_directory lists the names a wait may use.";
+var MATTER_GUIDANCE = "Matters (事, T numbers) are shared work items on the mailbox server: matter_add(title, due, next, …), matter_list, matter_get(id), matter_update(id, …), matter_note(id, text), matter_close(id, result: done|cancelled, evidence); who_directory lists the names a wait may use.";
 var str = (v) => typeof v === "string" ? v.trim() : "";
 function waitFacts(waits, env, dir) {
   if (!Array.isArray(waits))
@@ -1101,7 +1101,7 @@ Read the whole thread, then answer them in a few sentences: the result, or what 
 };
 
 // src/index.ts
-var VERSION = "0.11.1";
+var VERSION = "0.11.2";
 var ID = "openclaw-beakdrop";
 var inFlightKey = (agent, thread) => `${agent}\x00${thread}`;
 var SLA_KEYS = { "thread.sla_warn": "sla_warn", "thread.sla_late": "sla_late", "thread.sla_overdue": "sla_overdue" };
