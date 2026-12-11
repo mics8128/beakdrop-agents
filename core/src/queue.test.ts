@@ -13,12 +13,12 @@ import { type WakeEvent, type WakeOptions, startWake } from "./index.ts";
 const quiet = { info() {}, warn() {}, error() {} };
 
 type Msg = { seq: number; folder: "inbox" | "sent"; read?: boolean; cc?: boolean };
-type FakeThread = { done?: boolean; assignee?: string; msgs: Msg[] };
+type FakeThread = { done?: boolean; assignee?: string; seen?: number; msgs: Msg[] };
 
 /** The server's derived state, reduced to one agent: the last word decides (to it: action; only cc: fyi; its own: waiting). */
 function myState(t: FakeThread) {
 	const last = t.msgs.at(-1);
-	return t.done ? "done" : last?.folder === "sent" ? "waiting" : last?.cc ? "fyi" : "action";
+	return t.done ? "done" : (t.seen ?? 0) >= (last?.seq ?? 0) ? "fyi" : last?.folder === "sent" ? "waiting" : last?.cc ? "fyi" : "action";
 }
 
 /** A stateful Mailbox: thread list (state=action), one thread, and a wake stream the test writes to. */
@@ -208,6 +208,29 @@ test("perAgent: a turn past softTimeoutMs keeps running but lets the next one st
 	await h.stop();
 	mb.close();
 	assert.deepEqual(ag.started, ["A", "B"]);
+});
+
+test("perAgent: a turn that marks the thread seen needs no recheck and is not listed unanswered", async () => {
+	const threads: Record<string, FakeThread> = {};
+	const mb = await mailbox(threads);
+	const seq = mb.send("T");
+	const file = stateFile();
+	const got: WakeEvent[] = [];
+	const h = startWake(
+		opts(mb.url, file, {
+			pollMinutes: 0.0005,
+			queueTimes: { recheckMs: 100 },
+			trigger: async (e) => (got.push(e), (threads.T.seen = seq), "ok" as const),
+		}),
+	);
+	await until(() => got.length === 1);
+	await sleep(400);
+	await h.stop();
+	mb.close();
+	assert.equal(got.length, 1);
+	const s = readState(file).identities.a;
+	assert.equal(s.unanswered?.T, undefined);
+	assert.deepEqual(s.queue, []);
 });
 
 test("perAgent: a turn with no reply is woken once more, then listed unanswered and left alone", async () => {
